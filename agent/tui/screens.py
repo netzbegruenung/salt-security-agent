@@ -12,12 +12,15 @@ from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.content import Content
 from textual.screen import ModalScreen, Screen
+from textual.timer import Timer
+from textual.widget import Widget
 from textual.widgets import DataTable, Input, Markdown, Static
 
 from agent.history import (
     KIND_CHAT,
     KIND_SCAN,
     KIND_SUBAGENT,
+    STATUS_RUNNING,
     Conversation,
     HistoryStore,
     parse_query,
@@ -27,13 +30,17 @@ from agent.tui.widgets import (
     Notice,
     SubagentLink,
     Transcript,
+    TranscriptBuilder,
     describe,
-    widgets_from_events,
 )
 
 # Keys pressed this soon after an approval prompt appears are ignored: they were
 # aimed at whatever was on screen before it (type-ahead, key repeat, a second `y`).
 APPROVAL_GRACE_SECONDS = 0.6
+
+# How often an open running scan, or the history list, is re-read from the database.
+LIVE_POLL_SECONDS = 1.0
+LIST_POLL_SECONDS = 3.0
 
 
 class ApprovalScreen(ModalScreen[bool]):
@@ -159,8 +166,23 @@ class HistoryScreen(Screen[int | None]):
         table.add_columns("when", "kind", "minion", "status", "risk", "title")
         self.query_one(Input).focus()
         self.refresh_rows()
+        self.set_interval(LIST_POLL_SECONDS, self._poll)
 
-    def refresh_rows(self) -> None:
+    def _poll(self) -> None:
+        """Pick up new conversations and status changes, keeping the selection."""
+        if self.app.screen is not self:
+            return
+        table = self.query_one(DataTable)
+        selected = self._rows[table.cursor_row].id if 0 <= table.cursor_row < len(self._rows) else None
+        before = [(row.id, row.status, row.risk, row.title) for row in self._rows]
+        self.refresh_rows(only_if_changed=before)
+        if selected is not None:
+            for index, row in enumerate(self._rows):
+                if row.id == selected:
+                    table.move_cursor(row=index, scroll=False)
+                    break
+
+    def refresh_rows(self, only_if_changed: list[tuple] | None = None) -> None:
         text = self.query_one(Input).value
         query = parse_query(text)
         label, kinds = KIND_CYCLE[self._kind_index]
@@ -172,6 +194,10 @@ class HistoryScreen(Screen[int | None]):
             rows = self.store.search(query)
         except Exception as exc:
             self.query_one("#filters", Static).update(Content(f"search failed: {exc}"))
+            return
+        if only_if_changed is not None and only_if_changed == [
+            (row.id, row.status, row.risk, row.title) for row in rows
+        ]:
             return
         self._rows = rows
         table = self.query_one(DataTable)
@@ -229,7 +255,12 @@ class HistoryScreen(Screen[int | None]):
 
 
 class ViewerScreen(Screen[None]):
-    """A stored conversation, read-only, with links into its sub-agents."""
+    """A stored conversation, read-only, with links into its sub-agents.
+
+    A conversation that is still running (a scan or sub-agent on a worker) is followed
+    live: new events are read from the database every `poll_interval` seconds and
+    appended, until its status changes and the report is shown.
+    """
 
     DEFAULT_CSS = """
     ViewerScreen #title { background: $primary; color: $text; padding: 0 1; text-style: bold; }
@@ -248,41 +279,100 @@ class ViewerScreen(Screen[None]):
         Binding("end,G", "end", show=False),
     ]
 
-    def __init__(self, store: HistoryStore, conversation: Conversation) -> None:
+    def __init__(
+        self, store: HistoryStore, conversation: Conversation, *, poll_interval: float = LIVE_POLL_SECONDS
+    ) -> None:
         super().__init__()
         self.store = store
         self.conversation = conversation
+        self.poll_interval = poll_interval
+        self.live = conversation.status == STATUS_RUNNING
+        self._builder = TranscriptBuilder(include_system=True, link_subagents=True)
+        self._poll_timer: Timer | None = None
+        self._polling = False
 
     def compose(self) -> ComposeResult:
-        yield Static(Content(describe(self.conversation)), id="title")
+        yield Static(id="title")
         yield Transcript()
-        yield Static(
-            Content(
-                "esc back · ↑↓/pgup/pgdn scroll · v expand/collapse tool output · "
-                "tab to a sub-agent and enter to open it"
-            ),
-            id="keys",
-        )
+        yield Static(id="keys")
+
+    def _refresh_bars(self) -> None:
+        title = describe(self.conversation)
+        if self.live:
+            title += "  ·  ● live"
+        self.query_one("#title", Static).update(Content(title))
+        keys = "esc back · ↑↓/pgup/pgdn scroll · v expand/collapse tool output · tab to a sub-agent and enter to open it"
+        if self.live:
+            keys = "end follow new output · " + keys
+        self.query_one("#keys", Static).update(Content(keys))
 
     async def on_mount(self) -> None:
         transcript = self.query_one(Transcript)
         conversation = self.conversation
-        widgets = widgets_from_events(
-            self.store.events(conversation.id), include_system=True, link_subagents=True
-        )
+        widgets = self._builder.feed(self.store.events(conversation.id))
         if conversation.parent_id is not None:
             widgets.insert(0, Notice(f"! sub-agent of conversation #{conversation.parent_id}"))
+        if self.live:
+            if not widgets:
+                widgets.append(Notice("! waiting for the first recorded step…"))
+            await transcript.mount_all(widgets)
+            transcript.anchor()
+            self._poll_timer = self.set_interval(self.poll_interval, self._poll)
+        else:
+            widgets.extend(self._ending_widgets())
+            if not widgets:
+                widgets.append(Notice("! nothing was recorded for this conversation"))
+            await transcript.mount_all(widgets)
+            transcript.scroll_home(animate=False)
+            transcript.anchor(False)
+        self._refresh_bars()
+
+    def _ending_widgets(self) -> list[Widget]:
+        conversation = self.conversation
+        widgets: list[Widget] = []
         if conversation.error:
             widgets.append(Notice(f"! {conversation.error}", error=True))
         if conversation.result:
             title = "Report" if conversation.kind == KIND_SCAN else "Result"
             widgets.append(Static(Content(title), classes="report-title"))
             widgets.append(Markdown(sanitize(conversation.result), open_links=False))
-        if not widgets:
-            widgets.append(Notice("! nothing was recorded for this conversation"))
-        await transcript.mount_all(widgets)
-        transcript.scroll_home(animate=False)
-        transcript.anchor(False)
+        return widgets
+
+    async def _poll(self) -> None:
+        """Append whatever the worker recorded since the last poll."""
+        if self._polling or not self.live:
+            return
+        self._polling = True
+        try:
+            try:
+                conversation = self.store.get_conversation(self.conversation.id)
+                events_ = self.store.events(self.conversation.id, after=self._builder.last_event_id)
+            except Exception as exc:
+                self.notify(f"cannot read the conversation: {exc}", severity="error", timeout=5)
+                return
+            if conversation is None:
+                self._stop_following()
+                await self.query_one(Transcript).mount(
+                    Notice("! this conversation was deleted", error=True)
+                )
+                return
+            widgets = self._builder.feed(events_)
+            self.conversation = conversation
+            if conversation.status != STATUS_RUNNING:
+                self._stop_following()
+                widgets.extend(self._ending_widgets())
+                widgets.append(Notice(f"! {conversation.kind} ended: {conversation.status}"))
+            if widgets:
+                await self.query_one(Transcript).mount_all(widgets)
+            self._refresh_bars()
+        finally:
+            self._polling = False
+
+    def _stop_following(self) -> None:
+        self.live = False
+        if self._poll_timer is not None:
+            self._poll_timer.stop()
+            self._poll_timer = None
 
     @on(SubagentLink.Open)
     def _open_subagent(self, event: SubagentLink.Open) -> None:
@@ -315,4 +405,8 @@ class ViewerScreen(Screen[None]):
         self.query_one(Transcript).scroll_home(animate=False)
 
     def action_end(self) -> None:
-        self.query_one(Transcript).scroll_end(animate=False)
+        transcript = self.query_one(Transcript)
+        if self.live:
+            transcript.anchor()
+        else:
+            transcript.scroll_end(animate=False)

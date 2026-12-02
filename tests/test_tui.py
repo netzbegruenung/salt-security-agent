@@ -218,6 +218,56 @@ def _seed(store) -> tuple[int, int, int]:
     return scan.conversation_id, child.conversation_id, chat.conversation_id
 
 
+async def test_viewer_follows_a_running_scan(store, llm_cfg, salt_cfg) -> None:
+    scan = Recorder.start(store, KIND_SCAN, "web-01.example.com", title="scan", nonce="ab12")
+    scan.message({"role": "system", "content": "system prompt"})
+    app = ChatApp(store, llm_cfg, salt_cfg, history_query="web")
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        viewer = app.screen
+        assert isinstance(viewer, ViewerScreen) and viewer.live
+        viewer._poll_timer.stop()
+        viewer._poll_timer = viewer.set_interval(0.05, viewer._poll)
+
+        # A worker in another process writes the call, then later its result.
+        scan.message({"role": "assistant", "content": None, "tool_calls": [tool_call("c1", "ls_minion", {"path": "/"})]})
+        await _wait_for(pilot, lambda: len(viewer.query(ToolCall)) == 1)
+        (call,) = viewer.query(ToolCall)
+        assert not call.has_result
+
+        scan.message(
+            {"role": "tool", "tool_call_id": "c1", "content": wrap_untrusted("bin\netc", "ab12")},
+            tool="ls_minion",
+        )
+        await _wait_for(pilot, lambda: call.has_result)
+        assert call._body == "bin\netc"
+        assert len(viewer.query(ToolCall)) == 1
+
+        scan.finish("done", result="# Report\n\nall fine", risk="low")
+        await _wait_for(pilot, lambda: not viewer.live)
+        assert viewer.conversation.risk == "low"
+        assert viewer.query(".report-title")
+        assert viewer._poll_timer is None
+
+
+async def test_history_list_picks_up_new_scans_and_status(store, llm_cfg, salt_cfg) -> None:
+    first = Recorder.start(store, KIND_SCAN, "web-01", title="scan")
+    app = ChatApp(store, llm_cfg, salt_cfg)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        screen = app.screen
+        assert isinstance(screen, HistoryScreen)
+        second = Recorder.start(store, KIND_SCAN, "web-02", title="scan")
+        screen.action_move(1)  # select the first scan; it must stay selected
+        first.finish("done", risk="high")
+        screen._poll()
+        assert [row.id for row in screen._rows] == [second.conversation_id, first.conversation_id]
+        assert screen._rows[1].status == "done"
+        assert screen.query_one("DataTable").cursor_row == 1
+
+
 async def test_history_search_and_viewer(store, llm_cfg, salt_cfg) -> None:
     scan_id, child_id, chat_id = _seed(store)
     app = ChatApp(store, llm_cfg, salt_cfg, history_query="web")
