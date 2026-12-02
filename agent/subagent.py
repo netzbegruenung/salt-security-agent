@@ -8,6 +8,7 @@ from typing import Any
 import httpx
 
 from agent.config import LLMConfig, SaltConfig, SubagentConfig
+from agent.history import STATUS_DONE, STATUS_NO_REPORT, AnyRecorder, NullRecorder
 from agent.llm_client import post_with_retry, wrap_untrusted
 from agent.tools.registry import (
     SUBMIT_FINDINGS_TOOL,
@@ -74,6 +75,7 @@ def run_subagent(
     salt_cfg: SaltConfig,
     subagent_cfg: SubagentConfig,
     index: int,
+    recorder: AnyRecorder | None = None,
 ) -> str:
     """Run one sub-agent to completion and return its findings as plain text.
 
@@ -81,17 +83,23 @@ def run_subagent(
     caller before it enters the orchestrator's context.
     """
     label = f"minion {minion} (sub-agent #{index})"
+    recorder = recorder or NullRecorder()
     subagent_tools = investigation_tools(salt_cfg) + [SUBMIT_FINDINGS_TOOL]
     nonce = secrets.token_hex(8)
+    recorder.update(nonce=nonce)
 
     user_message = f"# Your Task\n\n{task}"
     if context.strip():
         user_message += f"\n\n# Context From The Orchestrator\n\n{context.strip()}"
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _system_prompt(minion, threat_model, nonce)},
-        {"role": "user", "content": user_message},
-    ]
+    messages: list[dict[str, Any]] = []
+
+    def add(message: dict[str, Any], **meta: Any) -> None:
+        messages.append(message)
+        recorder.message(message, **meta)
+
+    add({"role": "system", "content": _system_prompt(minion, threat_model, nonce)})
+    add({"role": "user", "content": user_message})
 
     logger.info("Sub-agent #%d for minion %s starting; task: %s", index, minion, task)
 
@@ -125,7 +133,7 @@ def run_subagent(
         )
         choice = response.json()["choices"][0]
         message = choice["message"]
-        messages.append(message)
+        add(message)
 
         if choice["finish_reason"] != "tool_calls":
             # No tool call left to make: fall back to whatever prose it produced.
@@ -138,11 +146,15 @@ def run_subagent(
             try:
                 arguments = json.loads(fn.get("arguments", "{}"))
             except json.JSONDecodeError as exc:
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call["id"],
-                    "content": f"ERROR: could not parse arguments: {exc}",
-                })
+                add(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call["id"],
+                        "content": f"ERROR: could not parse arguments: {exc}",
+                    },
+                    tool=name,
+                    failed=True,
+                )
                 continue
             logger.debug("Sub-agent #%d tool call: %s(%s)", index, name, arguments)
 
@@ -153,27 +165,38 @@ def run_subagent(
                     if findings
                     else "ERROR: `findings` was empty. Call submit_findings again with your findings."
                 )
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tool_call["id"],
-                    "content": tool_content,
-                })
+                add(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call["id"],
+                        "content": tool_content,
+                    },
+                    tool=name,
+                    failed=not findings,
+                )
                 continue
 
+            failed = False
             try:
                 result = call_investigation_tool(name, arguments, minion, salt_cfg)
                 if result is None:
                     result = f"Unknown or unavailable tool for a sub-agent: {name}"
+                    failed = True
                 else:
                     tool_calls_made += 1
             except Exception as exc:
                 result = f"ERROR: {exc}"
+                failed = True
 
-            messages.append({
-                "role": "tool",
-                "tool_call_id": tool_call["id"],
-                "content": wrap_untrusted(result, nonce),
-            })
+            add(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call["id"],
+                    "content": wrap_untrusted(result, nonce),
+                },
+                tool=name,
+                failed=failed,
+            )
 
         if findings:
             break
@@ -193,7 +216,7 @@ def run_subagent(
             minion,
             iterations_used,
         )
-        messages.append({
+        add({
             "role": "user",
             "content": (
                 "Stop investigating and call the `submit_findings` tool now with whatever you "
@@ -214,6 +237,7 @@ def run_subagent(
             label,
         )
         forced_message = forced.json()["choices"][0]["message"]
+        recorder.message(forced_message)
         for tool_call in forced_message.get("tool_calls") or []:
             if tool_call["function"]["name"] != "submit_findings":
                 continue
@@ -227,6 +251,7 @@ def run_subagent(
 
     if not findings:
         logger.error("Sub-agent #%d for minion %s produced no findings.", index, minion)
+        recorder.finish(STATUS_NO_REPORT)
         return (
             "The sub-agent failed to produce findings for this task. Nothing was "
             "established; investigate this yourself if it matters for the report."
@@ -239,4 +264,5 @@ def run_subagent(
         iterations_used,
         tool_calls_made,
     )
+    recorder.finish(STATUS_DONE, result=findings)
     return findings

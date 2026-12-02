@@ -53,3 +53,11 @@ result_backend = "redis://localhost:6379/0"
 # from_address = "alerts@example.com"
 # to_address = "soc@example.com"
 # use_starttls = true  # STARTTLS on the given port; set false for implicit TLS / SMTPS on 465
+
+# Optional. Every scan, sub-agent and chat conversation is logged to SQLite so it
+# can be reviewed later (`salt-security-agent history`). The file holds minion
+# data the agent read and is created owner-only (0600). Defaults shown.
+# [history]
+# enabled = true
+# database_path = "/var/lib/salt-security-agent/history.db"
+# retention_days = 90  # delete older conversations; default: keep forever

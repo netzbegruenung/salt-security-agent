@@ -11,6 +11,14 @@ from typing import Any
 import httpx
 
 from agent.config import LLMConfig, SaltConfig, SmtpConfig, SubagentConfig
+from agent.history import (
+    KIND_SUBAGENT,
+    STATUS_DONE,
+    STATUS_NO_REPORT,
+    AnyRecorder,
+    NullRecorder,
+    title_from,
+)
 from agent.llm_client import (
     COMPACTION_KEEP_HEAD,
     COMPACTION_KEEP_TAIL,
@@ -100,6 +108,7 @@ def _run_spawn(
     salt_cfg: SaltConfig,
     subagent_cfg: SubagentConfig,
     index: int,
+    recorder: AnyRecorder,
 ) -> str:
     """Run one delegated sub-agent, converting refusals and failures into tool output."""
     if index > subagent_cfg.max_spawns:
@@ -117,6 +126,12 @@ def _run_spawn(
     if not task:
         return "ERROR: `task` is required and must describe what the sub-agent should investigate."
 
+    child = recorder.child(
+        KIND_SUBAGENT,
+        minion,
+        title=title_from(f"#{index}: {task}"),
+        model=llm_cfg.model,
+    )
     try:
         return run_subagent(
             client=client,
@@ -129,8 +144,10 @@ def _run_spawn(
             salt_cfg=salt_cfg,
             subagent_cfg=subagent_cfg,
             index=index,
+            recorder=child,
         )
     except Exception as exc:
+        child.finish("failed", error=f"{type(exc).__name__}: {exc}")
         logger.exception("Sub-agent #%d for minion %s failed: %s", index, minion, exc)
         return f"ERROR: the sub-agent failed and returned nothing: {exc}"
 
@@ -159,8 +176,13 @@ def run_agent(
     salt_cfg: SaltConfig,
     smtp_cfg: SmtpConfig | None = None,
     subagent_cfg: SubagentConfig | None = None,
+    recorder: AnyRecorder | None = None,
 ) -> str:
+    """Run one scan and return the report. `recorder` receives every message; the
+    caller owns the conversation record and marks failures, this function marks the
+    outcome of a scan that returns."""
     subagent_cfg = subagent_cfg or SubagentConfig()
+    recorder = recorder or NullRecorder()
     threat_model_path = resolve_for_minion(llm_cfg.threat_model_path, minion)
     task_path = resolve_for_minion(llm_cfg.task_path, minion)
     threat_model = threat_model_path.read_text(encoding="utf-8")
@@ -171,6 +193,7 @@ def run_agent(
         tools.append(SPAWN_SUBAGENT_TOOL)
 
     nonce = secrets.token_hex(8)
+    recorder.update(model=llm_cfg.model, nonce=nonce)
     now = datetime.now(timezone.utc)
     system_prompt = (
         f"# Current Date and Time\n\n"
@@ -204,10 +227,14 @@ def run_agent(
         f"{wrap_untrusted(processes, nonce)}"
     )
 
-    messages: list[dict[str, Any]] = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_message},
-    ]
+    messages: list[dict[str, Any]] = []
+
+    def add(message: dict[str, Any], **meta: Any) -> None:
+        messages.append(message)
+        recorder.message(message, **meta)
+
+    add({"role": "system", "content": system_prompt})
+    add({"role": "user", "content": user_message})
 
     headers = {
         "Authorization": f"Bearer {llm_cfg.access_token}",
@@ -215,6 +242,7 @@ def run_agent(
     }
 
     report: str | None = None
+    risk: str | None = None
     spawns_used = 0
     char_budget = llm_cfg.context_char_budget
     compaction_soft_limit = int(char_budget * COMPACTION_THRESHOLD)
@@ -253,6 +281,7 @@ def run_agent(
                     f"minion {minion}",
                     _COMPACTION_CONTINUATION,
                 )
+                recorder.compaction(messages)
                 last_compacted_msg_count = len(messages)
             response = post_with_retry(
                 client,
@@ -268,7 +297,7 @@ def run_agent(
             )
             choice = response.json()["choices"][0]
             message = choice["message"]
-            messages.append(message)
+            add(message)
 
             if choice["finish_reason"] != "tool_calls":
                 break
@@ -291,6 +320,7 @@ def run_agent(
                         salt_cfg,
                         subagent_cfg,
                         spawns_used,
+                        recorder,
                     )
                 else:
                     try:
@@ -298,20 +328,24 @@ def run_agent(
                     except Exception as exc:
                         result = f"ERROR: {exc}"
 
+                failed = result.startswith("ERROR:")
                 if name == "create_report":
                     report = result
+                    risk = str(arguments.get("overall_risk") or "") or None
                     tool_content = "Report recorded. End your turn now."
                 elif name in _TRUSTED_RESULT_TOOLS:
                     tool_content = result
                 else:
                     tool_content = wrap_untrusted(result, nonce)
 
-                messages.append(
+                add(
                     {
                         "role": "tool",
                         "tool_call_id": tool_call["id"],
                         "content": tool_content,
-                    }
+                    },
+                    tool=name,
+                    failed=failed,
                 )
 
             if spawns_used >= subagent_cfg.max_spawns and SPAWN_SUBAGENT_TOOL in tools:
@@ -324,13 +358,14 @@ def run_agent(
 
         if report is not None:
             logger.info("Report received via create_report after %d iteration(s).", iterations_used)
+            recorder.finish(STATUS_DONE, result=report, risk=risk)
             return report
 
         logger.warning(
             "Agent did not call create_report after %d iteration(s); forcing a final call.",
             iterations_used,
         )
-        messages.append({
+        add({
             "role": "user",
             "content": (
                 "Your investigation is complete. Call the `create_report` tool now with the "
@@ -350,6 +385,7 @@ def run_agent(
             f"minion {minion}",
         )
         forced_message = forced_response.json()["choices"][0]["message"]
+        recorder.message(forced_message)
         for tool_call in forced_message.get("tool_calls") or []:
             if tool_call["function"]["name"] != "create_report":
                 continue
@@ -357,12 +393,17 @@ def run_agent(
                 arguments = json.loads(tool_call["function"].get("arguments", "{}"))
             except json.JSONDecodeError:
                 continue
-            return create_report(
+            report = create_report(
                 minion=minion,
                 summary=arguments.get("summary", ""),
                 overall_risk=arguments.get("overall_risk", ""),
                 findings=arguments.get("findings"),
             )
+            recorder.finish(
+                STATUS_DONE, result=report, risk=str(arguments.get("overall_risk") or "") or None
+            )
+            return report
 
         logger.error("Agent failed to produce a report for minion %s.", minion)
+        recorder.finish(STATUS_NO_REPORT)
         return ""

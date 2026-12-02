@@ -1,0 +1,262 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+from textual import events
+from textual.app import App, ComposeResult
+
+import agent.chat as chat_module
+from agent.chat import ChatSession
+from agent.history import KIND_CHAT, KIND_SCAN, Recorder
+from agent.llm_client import wrap_untrusted
+from agent.tui.app import ChatApp, ChatScreen
+from agent.tui.input import ChatInput
+from agent.tui.screens import ApprovalScreen, HistoryScreen, ViewerScreen
+from agent.tui.widgets import ApprovalRecord, SubagentLink, ToolCall, Transcript, UserMessage
+
+GRACE = 0.3
+
+
+class ApprovalHost(App):
+    def __init__(self) -> None:
+        super().__init__()
+        self.answers: list[bool] = []
+
+    def ask(self) -> None:
+        self.push_screen(ApprovalScreen("read_file_minion", {"file": "/etc/shadow"}, grace=GRACE), self.answers.append)
+
+
+async def _ask(pilot) -> None:
+    pilot.app.ask()
+    await pilot.pause()
+
+
+async def test_keys_during_grace_period_are_ignored() -> None:
+    app = ApprovalHost()
+    async with app.run_test() as pilot:
+        await _ask(pilot)
+        await pilot.press("y", "y", "enter")
+        assert app.answers == []
+        assert isinstance(app.screen, ApprovalScreen)
+        await pilot.pause(GRACE + 0.1)
+        await pilot.press("y")
+        await pilot.pause()
+        assert app.answers == [True]
+
+
+@pytest.mark.parametrize("key", ["n", "enter", "tab", "escape", "space", "Y", "up", "ctrl+y"])
+async def test_anything_but_y_denies(key: str) -> None:
+    app = ApprovalHost()
+    async with app.run_test() as pilot:
+        await _ask(pilot)
+        await pilot.pause(GRACE + 0.1)
+        await pilot.press(key)
+        await pilot.pause()
+        assert app.answers == ([True] if key == "Y" else [False])
+
+
+async def test_paste_never_answers() -> None:
+    app = ApprovalHost()
+    async with app.run_test() as pilot:
+        await _ask(pilot)
+        await pilot.pause(GRACE + 0.1)
+        app.post_message(events.Paste("y"))
+        await pilot.pause()
+        assert app.answers == []
+        assert isinstance(app.screen, ApprovalScreen)
+
+
+class InputHost(App):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sent: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield ChatInput(["/help", "/history", "/quit"])
+
+    def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
+        self.sent.append(event.text)
+        chat_input = self.query_one(ChatInput)
+        chat_input.remember(event.text)
+        chat_input.load_text("")
+
+
+async def test_input_multiline_history_and_completion() -> None:
+    app = InputHost()
+    async with app.run_test() as pilot:
+        chat_input = app.query_one(ChatInput)
+        chat_input.focus()
+        await pilot.press(*"hello", "ctrl+j", *"world", "enter")
+        assert app.sent == ["hello\nworld"]
+        assert chat_input.text == ""
+
+        app.post_message(events.Paste("line one\nline two"))  # as the driver delivers it
+        await pilot.pause()
+        assert chat_input.text == "line one\nline two"
+        assert app.sent == ["hello\nworld"]  # a multi-line paste never sends
+        chat_input.load_text("")
+
+        await pilot.press("up")
+        assert chat_input.text == "hello\nworld"
+        await pilot.press("down")  # cursor ends on the last line, so this leaves history
+        assert chat_input.text == ""
+
+        await pilot.press(*"/hi", "tab")
+        assert chat_input.text == "/history "
+
+
+def tool_call(call_id: str, name: str, arguments: dict) -> dict:
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+async def _wait_for(pilot, condition, timeout: float = 5.0) -> None:
+    for _ in range(int(timeout / 0.05)):
+        if condition():
+            return
+        await pilot.pause(0.05)
+    raise AssertionError("condition not met in time")
+
+
+async def test_chat_turn_with_approval(monkeypatch, store, llm_cfg, salt_cfg) -> None:
+    monkeypatch.setattr(ChatScreen, "approval_grace", 0.0)
+    monkeypatch.setattr(chat_module, "approval_required", lambda name, cfg: name == "read_file_minion")
+    monkeypatch.setattr(chat_module, "prepare_approval", lambda n, a, m: (a, {"file": a["path"]}))
+    monkeypatch.setattr(chat_module, "call_chat_tool", lambda *a, **k: "PermitRootLogin [bold]no[/bold]")
+    replies = [
+        (
+            {
+                "role": "assistant",
+                "content": "Checking **sshd**.",
+                "tool_calls": [tool_call("t1", "read_file_minion", {"path": "/etc/ssh/sshd_config"})],
+            },
+            "tool_calls",
+        ),
+        ({"role": "assistant", "content": "Root login is disabled."}, "stop"),
+    ]
+
+    def stream(client, url, headers, payload, label, on_text):
+        message, reason = replies.pop(0)
+        on_text(message["content"])
+        return message, reason
+
+    monkeypatch.setattr(chat_module, "stream_chat_completion", stream)
+
+    session = ChatSession("web-01", llm_cfg, salt_cfg, store)
+    app = ChatApp(store, llm_cfg, salt_cfg, session=session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press(*"is root login on?", "enter")
+        await _wait_for(pilot, lambda: isinstance(app.screen, ApprovalScreen))
+        await pilot.press("y")
+        screen = app.chat_screen
+        await _wait_for(pilot, lambda: not screen.busy)
+
+        transcript = screen.query_one(Transcript)
+        (call,) = transcript.query(ToolCall)
+        assert call.has_result
+        assert "failed" not in call.classes
+        # Minion output is shown literally, never as markup.
+        call.expanded = True
+        await pilot.pause()
+        assert "[bold]no[/bold]" in str(call._body_widget.render())
+        (record,) = transcript.query(ApprovalRecord)
+        assert "approved" in record.classes
+        assert len(transcript.query(UserMessage)) == 1
+
+    conversation = store.get_conversation(session.conversation_id)
+    assert conversation.status == "closed"
+    assert [e.data["approved"] for e in store.events(conversation.id) if e.type == "approval"] == [True]
+
+
+class InterruptibleApprovalHost(ApprovalHost):
+    BINDINGS = ChatApp.BINDINGS
+    action_interrupt = ChatApp.action_interrupt
+
+
+async def test_ctrl_c_denies_a_pending_approval() -> None:
+    app = InterruptibleApprovalHost()
+    async with app.run_test() as pilot:
+        await _ask(pilot)
+        await pilot.press("ctrl+c")  # even inside the grace period
+        await pilot.pause()
+        assert app.answers == [False]
+
+
+async def test_ctrl_c_quits_on_empty_input(store, llm_cfg, salt_cfg) -> None:
+    session = ChatSession("web-01", llm_cfg, salt_cfg, store)
+    app = ChatApp(store, llm_cfg, salt_cfg, session=session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("a", "ctrl+c")
+        assert app.chat_screen.query_one(ChatInput).text == ""
+        assert app.is_running
+        await pilot.press("ctrl+c")
+        await pilot.pause()
+    assert not app.is_running
+
+
+def _seed(store) -> tuple[int, int, int]:
+    scan = Recorder.start(store, KIND_SCAN, "web-01.example.com", title="scan", nonce="ab12")
+    scan.message({"role": "system", "content": "system prompt"})
+    scan.message({"role": "user", "content": "task"})
+    scan.message({"role": "assistant", "content": None, "tool_calls": [tool_call("c1", "ls_minion", {"path": "/"})]})
+    scan.message(
+        {"role": "tool", "tool_call_id": "c1", "content": wrap_untrusted("bin\netc", "ab12")},
+        tool="ls_minion",
+        failed=False,
+    )
+    child = scan.child("subagent", "web-01.example.com", title="#1: crons")
+    child.message({"role": "user", "content": "audit crons"})
+    child.finish("done", result="crons ok")
+    scan.finish("done", result="# Report\n\nall fine", risk="low")
+
+    chat = Recorder.start(store, KIND_CHAT, "db-01", title="hello", nonce="cd34", status="closed")
+    chat.message({"role": "system", "content": "sys"})
+    chat.message({"role": "user", "content": "hello"})
+    chat.message({"role": "assistant", "content": "hi there"})
+    return scan.conversation_id, child.conversation_id, chat.conversation_id
+
+
+async def test_history_search_and_viewer(store, llm_cfg, salt_cfg) -> None:
+    scan_id, child_id, chat_id = _seed(store)
+    app = ChatApp(store, llm_cfg, salt_cfg, history_query="web")
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        assert isinstance(app.screen, HistoryScreen)
+        assert [row.id for row in app.screen._rows] == [scan_id]
+
+        await pilot.press("enter")
+        await pilot.pause()
+        viewer = app.screen
+        assert isinstance(viewer, ViewerScreen)
+        (call,) = viewer.query(ToolCall)
+        assert call._body == "bin\netc"  # markers stripped for display
+        (link,) = viewer.query(SubagentLink)
+        assert link.conversation_id == child_id
+
+        link.focus()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ViewerScreen) and app.screen.conversation.id == child_id
+
+        await pilot.press("escape")
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, HistoryScreen)
+
+        # Tab cycles the kind filter; clearing the search shows the chat.
+        search = app.screen.query_one("#query")
+        search.value = ""
+        await pilot.pause()
+        assert {row.id for row in app.screen._rows} == {scan_id, chat_id}
+        await pilot.press("tab")  # chats only
+        await pilot.pause()
+        assert [row.id for row in app.screen._rows] == [chat_id]
+
+        await pilot.press("enter")
+        await _wait_for(pilot, lambda: isinstance(app.screen, ChatScreen))
+        assert app.chat_screen.session.conversation_id == chat_id
+        assert app.chat_screen.session.nonce == "cd34"
+        assert len(app.chat_screen.query(UserMessage)) == 1
+    assert store.get_conversation(chat_id).status == "closed"

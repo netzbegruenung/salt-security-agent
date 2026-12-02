@@ -4,6 +4,7 @@ import logging
 from datetime import date
 
 from agent.celery_app import app, cfg
+from agent.history import KIND_SCAN, STATUS_FAILED, Recorder, open_store
 from agent.llm_agent import run_agent
 from agent.scheduler import IN_PROGRESS_TTL, mark_scanned, pick_next_minion, refresh_in_progress
 from agent.tools.minion_tools import get_processes
@@ -29,6 +30,15 @@ def dispatch_scans() -> None:
 def scan_minion(self, minion: str) -> str:
     logger.info("Starting scan of minion: %s", minion)
     refresh_in_progress(cfg.celery.broker_url, minion)
+    attempt = self.request.retries
+    recorder = Recorder.start(
+        open_store(cfg.history),
+        KIND_SCAN,
+        minion,
+        task_id=self.request.id,
+        model=cfg.llm.model,
+        title="scan" if attempt == 0 else f"scan (retry {attempt})",
+    )
     try:
         processes = get_processes(minion)
         report = run_agent(
@@ -38,6 +48,7 @@ def scan_minion(self, minion: str) -> str:
             salt_cfg=cfg.salt,
             smtp_cfg=cfg.smtp,
             subagent_cfg=cfg.subagents,
+            recorder=recorder,
         )
         mark_scanned(cfg.celery.broker_url, minion)
         logger.info("Scan complete for minion %s.", minion)
@@ -51,4 +62,5 @@ def scan_minion(self, minion: str) -> str:
         return report
     except Exception as exc:
         logger.exception("Scan failed for minion %s: %s", minion, exc)
+        recorder.finish(STATUS_FAILED, error=f"{type(exc).__name__}: {exc}")
         raise self.retry(exc=exc, countdown=60)
