@@ -245,3 +245,25 @@ def test_scan_forces_report_after_truncated_tool_call(monkeypatch, llm_cfg, salt
     assert queue == []
     assert called == []
     assert "fine" in report
+
+
+def test_scan_caps_the_initial_process_list(monkeypatch, llm_cfg, salt_cfg) -> None:
+    from agent.tools.minion_tools import MAX_PROCESS_LIST_CHARS
+
+    sent: list[dict[str, Any]] = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_post(client, url, headers, payload, label):
+        sent.append(json.loads(json.dumps(payload)))
+        raise Stop
+
+    monkeypatch.setattr(llm_agent, "post_with_retry", fake_post)
+    try:
+        llm_agent.run_agent("web-01", "p" * (MAX_PROCESS_LIST_CHARS * 3), llm_cfg, salt_cfg)
+    except Stop:
+        pass
+    user_message = sent[0]["messages"][1]["content"]
+    assert len(user_message) < MAX_PROCESS_LIST_CHARS + 2_000
+    assert "process list truncated" in user_message

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import tempfile
 import time
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -35,6 +37,47 @@ def wrap_untrusted(content: str, nonce: str) -> str:
     )
 
 
+PAYLOAD_PREVIEW_CHARS = 500
+
+
+def describe_payload(payload: dict[str, Any]) -> str:
+    """Summarize a rejected request for the log and dump it in full to a private file.
+
+    The log gets one line per message (role, size, tool calls, start of the content);
+    the file holds the exact JSON that was sent.
+    """
+    messages = payload.get("messages") or []
+    body = json.dumps(payload, ensure_ascii=False, indent=2)
+    lines = [
+        f"Request: {len(body)} chars, {len(messages)} message(s), "
+        f"{len(payload.get('tools') or [])} tool(s)"
+    ]
+    for index, message in enumerate(messages):
+        content = message.get("content") or ""
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False)
+        calls = ", ".join(
+            call.get("function", {}).get("name", "?") for call in message.get("tool_calls") or []
+        )
+        preview = content[:PAYLOAD_PREVIEW_CHARS].replace("\n", "\\n")
+        if len(content) > PAYLOAD_PREVIEW_CHARS:
+            preview += " …"
+        lines.append(
+            f"  [{index}] {message.get('role', '?')} {len(content)} chars"
+            + (f" tool_calls=[{calls}]" if calls else "")
+            + (f" tool_call_id={message['tool_call_id']}" if message.get("tool_call_id") else "")
+            + f": {preview}"
+        )
+    try:
+        fd, path = tempfile.mkstemp(prefix="llm-request-", suffix=".json")
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        lines.append(f"Full request written to {path}")
+    except OSError as exc:
+        lines.append(f"Could not write the full request to a file: {exc}")
+    return "\n".join(lines)
+
+
 def post_with_retry(
     client: httpx.Client,
     url: str,
@@ -64,6 +107,14 @@ def post_with_retry(
             time.sleep(SERVER_ERROR_BACKOFF_SECONDS)
             continue
         if response.status_code < 500:
+            if response.is_error:
+                logger.error(
+                    "LLM request for %s returned %d: %s\n%s",
+                    label,
+                    response.status_code,
+                    response.text[:2000],
+                    describe_payload(payload),
+                )
             response.raise_for_status()
             return response
         if attempt >= SERVER_ERROR_MAX_RETRIES:

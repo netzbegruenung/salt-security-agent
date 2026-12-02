@@ -21,6 +21,10 @@ DEFAULT_READ_LINES = 300
 MAX_READ_LINES = 2000
 MAX_READ_CHARS = 200_000
 
+# Limits for `get_processes`, whose output opens every scan prompt.
+MAX_PROCESS_LINE_CHARS = 400
+MAX_PROCESS_LIST_CHARS = 100_000
+
 # Result limits for `grep_file_minion`.
 DEFAULT_GREP_MATCHES = 100
 MAX_GREP_MATCHES = 500
@@ -267,16 +271,29 @@ def get_processes(minion: str) -> str:
     Filters out any PID whose /proc/<pid>/cgroup matches a known container runtime
     (Docker, Podman, CRI-O, containerd/Kubernetes, LXC) so that processes from
     `docker compose` and similar do not appear as host-level installed applications.
+
+    Kernel threads are only counted: a many-core host runs hundreds of them and they
+    say nothing about installed software. They are recognised by VSZ 0 as well as the
+    bracketed name, so a user-space process disguised as `[kworker]` is still listed.
+    Lines are cut at MAX_PROCESS_LINE_CHARS (VM command lines run to several KB).
     """
     awk = (
         "NR==1{print;next}"
+        "$5==0&&$11~/^\\[.*\\]$/{kthreads++;next}"
         "{pid=$2;cg=\"/proc/\" pid \"/cgroup\";skip=0;"
         "while((getline l<cg)>0)"
         "if(l~/(docker|libpod|crio|cri-containerd)-[0-9a-f]{6,}|\\/docker\\/[0-9a-f]|kubepods|\\/lxc\\/|lxc\\.payload/)"
         "{skip=1;break}"
-        "close(cg);if(!skip)print}"
+        "close(cg);if(skip)next;"
+        f"if(length($0)>{MAX_PROCESS_LINE_CHARS})"
+        f"print substr($0,1,{MAX_PROCESS_LINE_CHARS}) \" ... [cut]\";else print}}"
+        "END{if(kthreads)print \"... [\" kthreads \" kernel threads omitted]\"}"
     )
-    return salt_run(minion, f"ps aux | awk '{awk}'")
+    output = salt_run(minion, f"ps aux | awk '{awk}'")
+    if output.startswith("ERROR:"):
+        return output
+    lines = [_strip_salt_prefix(minion, line) for line in output.splitlines()]
+    return _truncate("\n".join(lines), MAX_PROCESS_LIST_CHARS, "process list")
 
 
 def get_running_services(minion: str) -> str:

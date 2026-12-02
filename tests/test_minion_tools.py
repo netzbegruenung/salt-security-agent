@@ -78,3 +78,57 @@ def test_path_arguments_are_validated_and_quoted(commands) -> None:
         stat_file_minion("web-01", "/etc/../shadow")
     verify_packages("web-01", "/opt/odd name$(id)")
     assert "p='/opt/odd name$(id)';" in commands[0]
+
+
+_PS_HEADER = "USER         PID %CPU %MEM    VSZ   RSS TTY      STAT START   TIME COMMAND"
+
+
+def _ps_line(pid: int, vsz: int, command: str) -> str:
+    return f"root {pid:>11}  0.0  0.0 {vsz:>6} {vsz:>5} ?        S    Oct30   0:00 {command}"
+
+
+def _run_process_awk(monkeypatch, ps_output: str) -> str:
+    """Run get_processes' real shell pipeline with `ps aux` replaced by canned output."""
+    sh = shutil.which("sh")
+    if sh is None or shutil.which("awk") is None:
+        pytest.skip("no sh/awk available")
+
+    def fake_salt_run(minion: str, command: str, **_) -> str:
+        assert command.startswith("ps aux | ")
+        script = command[len("ps aux | "):]
+        result = subprocess.run(
+            [sh, "-c", script], input=ps_output, capture_output=True, text=True, check=True
+        )
+        return "\n".join(f"{minion}: {line}" for line in result.stdout.strip().splitlines())
+
+    monkeypatch.setattr(minion_tools, "salt_run", fake_salt_run)
+    return minion_tools.get_processes("pve-01")
+
+
+def test_process_list_omits_kernel_threads_and_salt_prefix(monkeypatch) -> None:
+    lines = [_PS_HEADER, _ps_line(1, 26168, "/usr/lib/systemd/systemd --system")]
+    lines += [_ps_line(100 + i, 0, f"[kworker/{i}:0H-events_highpri]") for i in range(500)]
+    # User space dressed up as a kernel thread must stay visible.
+    lines.append(_ps_line(9999, 4242, "[kworker/0:1]"))
+    output = _run_process_awk(monkeypatch, "\n".join(lines) + "\n")
+
+    assert "pve-01: " not in output
+    assert "events_highpri" not in output
+    assert "[kworker/0:1]" in output
+    assert "... [500 kernel threads omitted]" in output
+    assert output.splitlines()[0] == _PS_HEADER
+
+
+def test_process_list_cuts_long_command_lines(monkeypatch) -> None:
+    kvm = "/usr/bin/kvm -id 101 " + "-device virtio-net-pci,mac=BC:24:11:00:00:01 " * 200
+    output = _run_process_awk(monkeypatch, f"{_PS_HEADER}\n{_ps_line(4711, 9999, kvm)}\n")
+    line = output.splitlines()[1]
+    assert line.endswith(" ... [cut]")
+    assert len(line) <= minion_tools.MAX_PROCESS_LINE_CHARS + len(" ... [cut]")
+
+
+def test_process_list_is_capped(monkeypatch) -> None:
+    lines = [_PS_HEADER] + [_ps_line(10 + i, 1000, "/usr/bin/worker " + "x" * 300) for i in range(2000)]
+    output = _run_process_awk(monkeypatch, "\n".join(lines) + "\n")
+    assert len(output) < minion_tools.MAX_PROCESS_LIST_CHARS + 200
+    assert output.endswith(f"[process list truncated at {minion_tools.MAX_PROCESS_LIST_CHARS} characters]")

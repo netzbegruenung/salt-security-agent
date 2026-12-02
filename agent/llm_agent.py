@@ -28,6 +28,7 @@ from agent.llm_client import (
 )
 from agent.subagent import run_subagent
 from agent.tools.alert_tool import send_alert
+from agent.tools.minion_tools import MAX_PROCESS_LIST_CHARS
 from agent.tools.registry import (
     REPORTING_TOOLS,
     SPAWN_SUBAGENT_TOOL,
@@ -191,6 +192,21 @@ def run_agent(
     tools = investigation_tools(salt_cfg) + list(REPORTING_TOOLS)
     if subagent_cfg.enabled:
         tools.append(SPAWN_SUBAGENT_TOOL)
+
+    # The process list opens the conversation and is never compacted away, so it
+    # must not eat the context window on its own.
+    if len(processes) > MAX_PROCESS_LIST_CHARS:
+        logger.warning(
+            "Process list for minion %s is %d chars; cutting it to %d.",
+            minion,
+            len(processes),
+            MAX_PROCESS_LIST_CHARS,
+        )
+        processes = (
+            f"{processes[:MAX_PROCESS_LIST_CHARS]}\n... [process list truncated at "
+            f"{MAX_PROCESS_LIST_CHARS} characters; use get_process_details on "
+            "specific PIDs to look further]"
+        )
 
     nonce = secrets.token_hex(8)
     recorder.update(model=llm_cfg.model, nonce=nonce)
