@@ -259,6 +259,9 @@ def widgets_from_events(
                 if include_system:
                     widgets.append(Foldable("system prompt", content, classes="system"))
             elif role == "user":
+                if meta.get("auto"):
+                    # Written by the chat loop itself; the notice before it says what happened.
+                    continue
                 if content.startswith("# Investigation So Far (Compacted)"):
                     widgets.append(Foldable("context compacted — summary", content, classes="system"))
                 else:

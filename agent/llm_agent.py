@@ -299,7 +299,10 @@ def run_agent(
             message = choice["message"]
             add(message)
 
-            if choice["finish_reason"] != "tool_calls":
+            # Some servers report tool calls with finish_reason "stop"; the calls decide.
+            # A reply cut off by the output limit may carry truncated tool-call arguments,
+            # so leave it to the forced create_report call below.
+            if choice.get("finish_reason") == "length" or not message.get("tool_calls"):
                 break
 
             for tool_call in message.get("tool_calls", []):

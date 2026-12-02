@@ -208,10 +208,13 @@ def chat(
             salt_cfg=cfg.salt,
             store=store,
             lookup_cfg=cfg.lookups,
+            chat_cfg=cfg.chat,
         )
     elif resume_id is not None:
         try:
-            session = ChatSession.resume(store, resume_id, cfg.llm, cfg.salt, cfg.lookups)
+            session = ChatSession.resume(
+                store, resume_id, cfg.llm, cfg.salt, cfg.lookups, cfg.chat
+            )
         except ResumeError as exc:
             raise click.ClickException(str(exc)) from exc
 
@@ -223,6 +226,7 @@ def chat(
             cfg.llm,
             cfg.salt,
             lookup_cfg=cfg.lookups,
+            chat_cfg=cfg.chat,
             session=session,
             verify_minion=verify,
         )
@@ -271,6 +275,7 @@ def history(
             cfg.llm,
             cfg.salt,
             lookup_cfg=cfg.lookups,
+            chat_cfg=cfg.chat,
             history_query=query,
             verify_minion=_minion_verifier(skip_key_check),
         )

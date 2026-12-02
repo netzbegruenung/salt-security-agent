@@ -136,7 +136,7 @@ async def test_chat_turn_with_approval(monkeypatch, store, llm_cfg, salt_cfg) ->
     ]
 
     def stream(client, url, headers, payload, label, on_text):
-        message, reason = replies.pop(0)
+        message, reason = replies.pop(0) if replies else ({"role": "assistant", "content": "DONE"}, "stop")
         on_text(message["content"])
         return message, reason
 

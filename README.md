@@ -105,6 +105,12 @@ database_path = "/var/lib/salt-security-agent/history.db"
 [lookups]
 # nameservers = ["10.0.0.53"]  # default: the master's system resolver
 timeout_seconds = 10
+
+# Optional. Interactive chat limits; see "Interactive chat".
+[chat]
+max_tool_rounds = 30     # tool-calling rounds per operator message
+auto_continue = true     # ask the model whether it is done when it stops without a tool call
+max_auto_continues = 3   # auto-continuations per operator message
 ```
 
 ### File-read consent
@@ -251,6 +257,15 @@ Responses stream as they are generated and are rendered as Markdown; if the endp
 rejects `stream: true`, the session falls back to buffered responses and says so. Tool
 calls appear as one folded line each; click one (or use `/verbose` / `ctrl+o`) to see
 the output.
+
+One message from you can take up to `chat.max_tool_rounds` tool-calling rounds (default
+30). Models sometimes stop after announcing a next step without taking it, so a reply
+without a tool call does not end the turn right away. Unless the reply ends in a question
+to you, the model is asked whether it is finished. A bare `DONE` ends the turn without a
+trace; anything else is shown after an "Auto-continuing (n/3)" notice and the
+investigation goes on. A reply cut off by the output limit is continued the same way.
+Both count towards `chat.max_auto_continues` (default 3) per message. The check costs one
+extra LLM call per answer; set `chat.auto_continue = false` to turn it off.
 
 The input field is a multi-line editor:
 

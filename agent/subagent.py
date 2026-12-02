@@ -135,7 +135,7 @@ def run_subagent(
         message = choice["message"]
         add(message)
 
-        if choice["finish_reason"] != "tool_calls":
+        if not message.get("tool_calls"):
             # No tool call left to make: fall back to whatever prose it produced.
             findings = (message.get("content") or "").strip() or None
             break

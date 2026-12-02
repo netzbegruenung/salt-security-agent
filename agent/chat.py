@@ -14,11 +14,11 @@ import logging
 import secrets
 import threading
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 import httpx
 
-from agent.config import LLMConfig, LookupConfig, SaltConfig
+from agent.config import ChatConfig, LLMConfig, LookupConfig, SaltConfig
 from agent.history import (
     KIND_CHAT,
     STATUS_CLOSED,
@@ -50,9 +50,6 @@ from agent.tools.registry import (
 
 logger = logging.getLogger(__name__)
 
-# Tool-call rounds allowed per user message before the model is told to wrap up.
-MAX_TOOL_ROUNDS = 30
-
 COMPACTION_THRESHOLD = 0.8
 _COMPACTION_CONTINUATION = (
     "Continue the conversation with the operator from here, using tools as needed."
@@ -63,6 +60,64 @@ DENIED_RESULT = (
     "wanted it and either propose a different approach or ask the operator what to do."
 )
 INTERRUPTED_RESULT = "INTERRUPTED: the operator cancelled this call before it ran."
+
+DONE_SENTINEL = "DONE"
+CONTINUE_NUDGE = (
+    "[automatic check, not from the operator] Your last reply did not call a tool. If "
+    "the operator's request is fully handled, or you are waiting for the operator's "
+    f"input, reply with exactly {DONE_SENTINEL} and nothing else. Otherwise carry on "
+    "with the next step now — call the tool you need instead of announcing it."
+)
+TRUNCATED_NUDGE = (
+    "[automatic check, not from the operator] Your reply was cut off by the output "
+    "limit. Continue exactly where you stopped."
+)
+TOOL_LIMIT_REQUEST = (
+    "You have reached the tool-call limit for this turn. Stop calling tools "
+    "and answer with what you have established so far."
+)
+
+
+def _asks_operator(message: dict[str, Any]) -> bool:
+    return (message.get("content") or "").rstrip().endswith("?")
+
+
+def _is_done(message: dict[str, Any]) -> bool:
+    if message.get("tool_calls"):
+        return False
+    return (message.get("content") or "").strip().rstrip(".").upper() == DONE_SENTINEL
+
+
+class _SentinelFilter:
+    """Holds streamed text back while it could still be the bare DONE sentinel.
+
+    `on_release` runs once, right before the first text is passed on.
+    """
+
+    def __init__(self, on_text: Callable[[str], None], on_release: Callable[[], None]) -> None:
+        self._on_text = on_text
+        self._on_release = on_release
+        self._held: list[str] = []
+        self.released = False
+
+    def __call__(self, chunk: str) -> None:
+        if self.released:
+            self._on_text(chunk)
+            return
+        self._held.append(chunk)
+        text = "".join(self._held).strip().rstrip(".").upper()
+        if not DONE_SENTINEL.startswith(text):
+            self.release()
+
+    def release(self) -> None:
+        if self.released:
+            return
+        self.released = True
+        self._on_release()
+        held = "".join(self._held)
+        self._held = []
+        if held:
+            self._on_text(held)
 
 
 class ChatObserver(Protocol):
@@ -115,6 +170,9 @@ def _system_prompt(minion: str, threat_model: str, nonce: str, gated: list[str])
         "must be absolute, without `..`, and `grep_file_minion` searches a single file, not "
         "a directory. Symlinks are resolved before the operator is asked. Read files in "
         "pages rather than pulling in everything at once.\n\n"
+        "Keep investigating until the operator's question is answered. When you decide to "
+        "check something, call the tool in the same reply — do not announce a next step "
+        "and then stop.\n\n"
         f"The lookup tools ({lookup_list}) run on the Salt master, not on the minion, and "
         "need the operator's approval for every call as well. They contact external DNS "
         "and RDAP servers, and those servers — possibly run by the attacker — learn which "
@@ -165,9 +223,11 @@ class ChatSession:
         conversation_id: int | None = None,
         messages: list[dict[str, Any]] | None = None,
         lookup_cfg: LookupConfig | None = None,
+        chat_cfg: ChatConfig | None = None,
     ) -> None:
         self.minion = minion
         self.lookup_cfg = lookup_cfg or LookupConfig()
+        self.chat_cfg = chat_cfg or ChatConfig()
         self.llm_cfg = llm_cfg
         self.salt_cfg = salt_cfg
         self.store = store
@@ -206,6 +266,7 @@ class ChatSession:
         llm_cfg: LLMConfig,
         salt_cfg: SaltConfig,
         lookup_cfg: LookupConfig | None = None,
+        chat_cfg: ChatConfig | None = None,
     ) -> "ChatSession":
         conversation = store.get_conversation(conversation_id)
         if conversation is None:
@@ -224,6 +285,7 @@ class ChatSession:
             conversation_id=conversation_id,
             messages=store.load_context(conversation_id),
             lookup_cfg=lookup_cfg,
+            chat_cfg=chat_cfg,
         )
         session._recorder.update(status=STATUS_OPEN, ended_at=None)
         session._recorder.notice("resumed")
@@ -296,52 +358,106 @@ class ChatSession:
 
     def _run_turn(self, observer: ChatObserver) -> None:
         label = f"chat {self.minion}"
-        for round_index in range(MAX_TOOL_ROUNDS):
+        max_rounds = self.chat_cfg.max_tool_rounds
+        continues = 0
+        check_in = False
+        for _ in range(max_rounds):
             if self._cancel.is_set():
                 self._notice(observer, "Cancelled.")
                 return
             self._maybe_compact(observer, label)
 
-            payload = {
-                "model": self.llm_cfg.model,
-                "messages": self.messages,
-                "tools": CHAT_TOOLS,
-                "tool_choice": "auto",
-            }
-            message, finish_reason = self._complete(payload, label, observer)
-            self._add(message)
+            if check_in:
+                check_in = False
+                result = self._check_in(label, observer, continues)
+                if result is None:
+                    return
+                message, finish_reason = result
+            else:
+                message, finish_reason = self._complete(self._payload(), label, observer)
+                self._add(message)
 
+            # Some servers report tool calls with finish_reason "stop"; the calls decide.
             tool_calls = message.get("tool_calls") or []
-            if finish_reason != "tool_calls" or not tool_calls:
-                return
+            if tool_calls:
+                if not self._run_tool_calls(tool_calls, observer):
+                    return
+                continue
 
-            if not self._run_tool_calls(tool_calls, observer):
+            if continues >= self.chat_cfg.max_auto_continues:
                 return
+            if finish_reason == "length":
+                continues += 1
+                self._notice(observer, "Reply cut off by the output limit; asking to continue.")
+                self._add({"role": "user", "content": TRUNCATED_NUDGE}, auto=True)
+                continue
+            if not self.chat_cfg.auto_continue or _asks_operator(message):
+                return
+            continues += 1
+            check_in = True
 
+        if check_in:
+            # The last round already produced an answer; there is nothing to summarize.
+            return
         self._notice(
-            observer, f"Tool-call limit ({MAX_TOOL_ROUNDS} rounds) reached; asking for a summary."
+            observer, f"Tool-call limit ({max_rounds} rounds) reached; asking for a summary."
         )
-        self._add(
-            {
-                "role": "user",
-                "content": (
-                    "You have reached the tool-call limit for this turn. Stop calling tools "
-                    "and answer with what you have established so far."
-                ),
-            }
-        )
+        self._add({"role": "user", "content": TOOL_LIMIT_REQUEST}, auto=True)
         message, _ = self._complete(
             {"model": self.llm_cfg.model, "messages": self.messages}, label, observer
         )
         self._add(message)
+
+    def _payload(self) -> dict[str, Any]:
+        return {
+            "model": self.llm_cfg.model,
+            "messages": self.messages,
+            "tools": CHAT_TOOLS,
+            "tool_choice": "auto",
+        }
+
+    def _check_in(
+        self,
+        label: str,
+        observer: ChatObserver,
+        number: int,
+    ) -> tuple[dict[str, Any], str] | None:
+        """Ask the model whether it is done. Returns None if it is.
+
+        A DONE answer is neither shown, recorded, nor kept in the context, so a finished
+        turn leaves no trace. Otherwise the check-in and the reply join the history.
+        """
+        nudge = {"role": "user", "content": CONTINUE_NUDGE}
+        text_filter = _SentinelFilter(
+            observer.on_assistant_text,
+            lambda: self._notice(
+                observer, f"Auto-continuing ({number}/{self.chat_cfg.max_auto_continues})."
+            ),
+        )
+        self.messages.append(nudge)
+        try:
+            message, finish_reason = self._complete(
+                self._payload(), label, observer, on_text=text_filter
+            )
+        finally:
+            self.messages.pop()
+        if _is_done(message):
+            return None
+        text_filter.release()
+        self._add(nudge, auto=True)
+        self._add(message)
+        return message, finish_reason
 
     def _complete(
         self,
         payload: dict[str, Any],
         label: str,
         observer: ChatObserver,
+        on_text: Callable[[str], None] | None = None,
     ) -> tuple[dict[str, Any], str]:
         """One completion, streamed when the endpoint supports it."""
+        if on_text is None:
+            on_text = observer.on_assistant_text
         if self._streaming:
             try:
                 return stream_chat_completion(
@@ -350,7 +466,7 @@ class ChatSession:
                     self._headers,
                     payload,
                     label,
-                    observer.on_assistant_text,
+                    on_text,
                 )
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code >= 500:
@@ -373,7 +489,7 @@ class ChatSession:
         choice = response.json()["choices"][0]
         message = choice["message"]
         if message.get("content"):
-            observer.on_assistant_text(message["content"])
+            on_text(message["content"])
         return message, choice.get("finish_reason") or "stop"
 
     def _run_tool_calls(
