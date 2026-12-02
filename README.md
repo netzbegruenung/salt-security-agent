@@ -36,6 +36,8 @@ Celery Beat ──► dispatch_scans (task)
   never-scanned minions are always eligible.
 - **LLM communication**: Raw HTTP via `httpx` to any OpenAI-compatible chat completions
   endpoint.
+- **Conversation history**: every scan, sub-agent and chat is logged to a SQLite
+  database; see [Conversation history](#conversation-history).
 
 ## Requirements
 
@@ -92,6 +94,12 @@ password = "changeme"
 from_address = "alerts@example.com"
 to_address = "soc@example.com"
 use_starttls = true  # STARTTLS; set false for implicit TLS / SMTPS (typically port 465)
+
+# Optional. Every conversation with the model is logged here; see "Conversation history".
+[history]
+enabled = true
+database_path = "/var/lib/salt-security-agent/history.db"
+# retention_days = 90   # delete older conversations; default: keep forever
 ```
 
 ### File-read consent
@@ -172,9 +180,10 @@ reports that failure to the main agent rather than aborting the scan.
 
 ### Interactive chat
 
-`salt-security-agent chat <minion>` opens a curses chat window for investigating one host
-by hand. It is a separate loop from the scan: no report is produced, no alert can be sent,
-and no sub-agents are spawned — you ask, the model investigates, you read the answer.
+`salt-security-agent chat <minion>` opens a terminal chat (built on
+[Textual](https://textual.textualize.io/)) for investigating one host by hand. It is a
+separate loop from the scan: no report is produced, no alert can be sent, and no
+sub-agents are spawned — you ask, the model investigates, you read the answer.
 
 Two tools exist **only** in this mode and are absent from the scan and sub-agent toolsets:
 
@@ -192,34 +201,99 @@ exactly one file:
   names the real file, plus the path the model asked for if that was a symlink, and the
   call then runs against exactly that file; if it has turned into a symlink in the
   meantime, the read is refused.
-- The whole call is printed in the transcript, untruncated, with every value quoted and
-  non-printable characters escaped. The footer only asks the question.
+- The whole call is shown in a dialog, untruncated, with every value quoted and
+  non-printable characters escaped. The decision is then kept in the transcript.
 - `y` approves it, **anything else denies it**, and a denial is fed back to the model as a
-  refusal it is told not to retry. Keys pressed in the first 0.6 s after the prompt
-  appears are ignored, and type-ahead is discarded, so a stray keystroke cannot approve a
-  call you have not read.
+  refusal it is told not to retry. Keys pressed in the first 0.6 s after the dialog
+  appears are ignored, and pasted text and mouse clicks never answer it, so a stray
+  keystroke cannot approve a call you have not read.
 
 All other inspection tools run without asking. Their output is wrapped in the usual
-untrusted-data markers with a per-session nonce before it reaches the model.
+untrusted-data markers with a per-session nonce before it reaches the model. Minion
+output is always drawn as literal text, never interpreted as markup.
 
 ```
-> is root login enabled over ssh?
-- read_file_minion path=/etc/ssh/sshd_config
-APPROVAL REQUIRED: read_file_minion
+› is root login enabled over ssh?
+▶ read_file_minion path=/etc/ssh/sshd_config  · 142 lines
+APPROVED: read_file_minion
   file = "/etc/ssh/sshd_config"
-approve the read_file_minion call shown above? [y/N]
+Root login is disabled: PermitRootLogin no (line 32).
 ```
 
-Responses stream as they are generated; if the endpoint rejects `stream: true`, the
-session falls back to buffered responses and says so. In-session commands: `/help`,
-`/verbose` (show full tool output instead of the first 12 lines), `/reset`, `/context`,
-`/quit`. `ctrl-c` cancels the running turn, or quits when the input line is empty; `pgup`
-/ `pgdn` scroll the transcript. When the conversation approaches the configured context
-budget it is compacted automatically, exactly as in a scan.
+Responses stream as they are generated and are rendered as Markdown; if the endpoint
+rejects `stream: true`, the session falls back to buffered responses and says so. Tool
+calls appear as one folded line each; click one (or use `/verbose` / `ctrl+o`) to see
+the output.
+
+The input field is a multi-line editor:
+
+| Key | Action |
+| --- | --- |
+| `enter` | send |
+| `ctrl+j`, `alt+enter` | new line (`shift+enter` too, where the terminal reports it) |
+| `up` / `down` | move between lines; on the first / last line, recall earlier messages |
+| `ctrl+w`, `ctrl+u`, `ctrl+k` | delete word / to line start / to line end |
+| `ctrl+z`, `ctrl+y` | undo / redo |
+| `ctrl+g` | edit the message in `$VISUAL` / `$EDITOR` |
+| `tab` | complete a `/command` |
+| `pgup` / `pgdn`, mouse wheel | scroll the transcript |
+| `ctrl+c` | cancel the running turn, clear the input, or quit when it is empty |
+
+Pasting multi-line text inserts it without sending. In-session commands: `/help`,
+`/history` (see below), `/verbose`, `/reset` (start a new conversation), `/context`,
+`/quit`. You can type the next message while the model is still working. When the
+conversation approaches the configured context budget it is compacted automatically,
+exactly as in a scan.
 
 The minion is fixed when the session starts and is checked against `salt-key -L`
-(`--skip-key-check` bypasses that). Since curses owns the terminal, logs are discarded
+(`--skip-key-check` bypasses that). Since the TUI owns the terminal, logs are discarded
 unless you pass `--log-file`.
+
+### Conversation history
+
+Every conversation with the model is written to the SQLite database at
+`history.database_path`: scheduled and manual scans, each sub-agent a scan spawns, and
+interactive chats. You can review exactly what the agent saw and did in runs nobody was
+watching.
+
+What is stored, append-only, per conversation:
+
+- every message exactly as it was sent to or received from the model, including the
+  system prompt, tool calls and tool results (still wrapped in their untrusted-data
+  markers);
+- compaction events with the condensed history that replaced the old one, so the
+  transcript stays complete even after compaction;
+- approvals and denials in chats, with the exact file that was shown;
+- notices, the final report or sub-agent findings, the overall risk, and the outcome
+  (`done`, `failed`, `no_report`, or for chats `open` / `closed`).
+
+Browse it with
+
+```bash
+salt-security-agent history                          # everything
+salt-security-agent history --minion web --since 7d  # pre-filled search
+salt-security-agent chat                             # same dialog, no minion given
+```
+
+or `/history` inside a chat. The dialog has one search field that matches parts of the
+minion ID and understands time filters (`today`, `yesterday`, `30m`, `24h`, `7d`, `2w`,
+`2026-11-30`, `2026-11-01..2026-11-15`, `kind:chat`). `tab` cycles the kind shown.
+`enter` opens the selected conversation:
+
+- **chats resume**: the model gets the conversation's context back (rebuilt from the
+  last compaction onwards, with the session's original nonce) and new messages are added
+  to the same record. `salt-security-agent chat --resume <id>` does the same directly.
+- **scans and sub-agents open read-only**, with the system prompt, every tool call
+  and its output, links to the scan's sub-agents, and the report.
+
+The database contains whatever the agent read from your minions — process lists, file
+contents you approved in chats, sub-agent findings — so treat it as sensitive. It is
+created with mode `0600`; run the worker and chats as the same user (or give that file's
+group read/write access deliberately), otherwise a chat user cannot open it. A new chat
+that cannot open the database warns and runs unrecorded; `history` and `--resume`
+refuse to start. Recording errors are logged and never abort a scan. Set
+`history.retention_days` to delete old conversations (checked whenever a process opens
+the database), or `history.enabled = false` to turn recording off.
 
 ### Reports
 
@@ -252,12 +326,19 @@ Investigate a single minion interactively (see [Interactive chat](#interactive-c
 salt-security-agent chat web-01.example.com
 ```
 
+Review past scans and chats (see [Conversation history](#conversation-history)):
+
+```bash
+salt-security-agent history --since 24h
+```
+
 Optional flags:
 
 ```bash
 salt-security-agent worker --config /etc/salt-security-agent/config.toml --loglevel DEBUG
 salt-security-agent beat   --config /etc/salt-security-agent/config.toml --loglevel INFO
 salt-security-agent chat   web-01.example.com --log-file /tmp/chat.log
+salt-security-agent chat   --resume 42
 ```
 
 ## File layout
@@ -266,6 +347,7 @@ salt-security-agent chat   web-01.example.com --log-file /tmp/chat.log
 salt-security-agent/
 ├── config.toml                        # Main configuration
 ├── pyproject.toml
+├── tests/                             # pytest suite (pip install -e '.[test]')
 ├── tasks/
 │   └── default_task.md                # Default agent task instructions
 ├── threat_models/
@@ -280,7 +362,12 @@ salt-security-agent/
     ├── llm_client.py                  # Shared LLM transport (httpx, retries, streaming, compaction)
     ├── subagent.py                    # Delegated sub-agent loop
     ├── chat.py                        # Interactive chat session (approval-gated tools)
-    ├── chat_ui.py                     # Curses front end for the chat
+    ├── history.py                     # SQLite conversation log, search queries
+    ├── tui/                           # Textual front end
+    │   ├── app.py                     # Chat screen and app navigation
+    │   ├── input.py                   # Multi-line message editor
+    │   ├── screens.py                 # Approval dialog, history search, read-only viewer
+    │   └── widgets.py                 # Transcript widgets
     └── tools/
         ├── registry.py                # Tool schemas + inspection-tool dispatch
         ├── minion_tools.py            # ls_minion, get_processes, get_cron_jobs, ...

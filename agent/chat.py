@@ -4,7 +4,7 @@ The scan pipeline (`agent.llm_agent`) is autonomous and ends in a report. This m
 is the opposite: a human drives the conversation, sees the model's reasoning stream in,
 and approves every call to the two tools that can pull arbitrary file content off the
 minion. It is deliberately UI-agnostic — `ChatSession.send` reports progress through a
-`ChatObserver`, which `agent.chat_ui` implements on top of curses.
+`ChatObserver`, which `agent.tui.app` implements on top of Textual.
 """
 
 from __future__ import annotations
@@ -19,6 +19,16 @@ from typing import Any, Protocol
 import httpx
 
 from agent.config import LLMConfig, SaltConfig
+from agent.history import (
+    KIND_CHAT,
+    STATUS_CLOSED,
+    STATUS_OPEN,
+    AnyRecorder,
+    HistoryStore,
+    NullRecorder,
+    Recorder,
+    title_from,
+)
 from agent.llm_agent import resolve_for_minion
 from agent.llm_client import (
     COMPACTION_KEEP_HEAD,
@@ -124,14 +134,35 @@ def _system_prompt(minion: str, threat_model: str, nonce: str, gated: list[str])
     )
 
 
-class ChatSession:
-    """One conversation about one minion. Not safe to drive from two threads at once."""
+class ResumeError(Exception):
+    """A stored conversation cannot be continued as a chat."""
 
-    def __init__(self, minion: str, llm_cfg: LLMConfig, salt_cfg: SaltConfig) -> None:
+
+class ChatSession:
+    """One conversation about one minion. Not safe to drive from two threads at once.
+
+    With a `store`, the conversation is recorded from its first user message on. A
+    session opened with `resume` keeps writing to the conversation it came from.
+    """
+
+    def __init__(
+        self,
+        minion: str,
+        llm_cfg: LLMConfig,
+        salt_cfg: SaltConfig,
+        store: HistoryStore | None = None,
+        *,
+        nonce: str | None = None,
+        conversation_id: int | None = None,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> None:
         self.minion = minion
         self.llm_cfg = llm_cfg
         self.salt_cfg = salt_cfg
-        self.nonce = secrets.token_hex(8)
+        self.store = store
+        # A resumed conversation keeps its nonce: its stored tool results are wrapped
+        # in markers that carry it, and the system prompt has to match them.
+        self.nonce = nonce or secrets.token_hex(8)
         self.threat_model = resolve_for_minion(llm_cfg.threat_model_path, minion).read_text(
             encoding="utf-8"
         )
@@ -142,6 +173,12 @@ class ChatSession:
             ),
         }
         self.messages: list[dict[str, Any]] = [self._system]
+        self._recorder: AnyRecorder = NullRecorder()
+        if store is not None and conversation_id is not None:
+            self._recorder = Recorder.attach(store, conversation_id)
+        if messages:
+            self.messages = [self._system] + [m for m in messages if m.get("role") != "system"]
+            self._answer_dangling_tool_calls()
         self._headers = {
             "Authorization": f"Bearer {llm_cfg.access_token}",
             "Content-Type": "application/json",
@@ -150,12 +187,49 @@ class ChatSession:
         self._cancel = threading.Event()
         self._streaming = True
 
+    @classmethod
+    def resume(
+        cls,
+        store: HistoryStore,
+        conversation_id: int,
+        llm_cfg: LLMConfig,
+        salt_cfg: SaltConfig,
+    ) -> "ChatSession":
+        conversation = store.get_conversation(conversation_id)
+        if conversation is None:
+            raise ResumeError(f"no conversation with id {conversation_id}")
+        if conversation.kind != KIND_CHAT:
+            raise ResumeError(
+                f"conversation {conversation_id} is a {conversation.kind}, not a chat; "
+                "it can only be viewed"
+            )
+        session = cls(
+            conversation.minion,
+            llm_cfg,
+            salt_cfg,
+            store,
+            nonce=conversation.nonce,
+            conversation_id=conversation_id,
+            messages=store.load_context(conversation_id),
+        )
+        session._recorder.update(status=STATUS_OPEN, ended_at=None)
+        session._recorder.notice("resumed")
+        return session
+
+    @property
+    def conversation_id(self) -> int | None:
+        return self._recorder.conversation_id
+
     # -- lifecycle -------------------------------------------------------------
 
     def close(self) -> None:
+        self._recorder.finish(STATUS_CLOSED)
         self._client.close()
 
     def reset(self) -> None:
+        """Forget the conversation. The next message starts a new recorded one."""
+        self._recorder.finish(STATUS_CLOSED)
+        self._recorder = NullRecorder()
         self.messages = [self._system]
 
     def cancel(self) -> None:
@@ -166,17 +240,43 @@ class ChatSession:
     def context_chars(self) -> int:
         return len(json.dumps(self.messages))
 
+    # -- recording -------------------------------------------------------------
+
+    def _ensure_recorded(self, first_text: str) -> None:
+        if self.store is None or self._recorder.conversation_id is not None:
+            return
+        self._recorder = Recorder.start(
+            self.store,
+            KIND_CHAT,
+            self.minion,
+            model=self.llm_cfg.model,
+            nonce=self.nonce,
+            title=title_from(first_text),
+            status=STATUS_OPEN,
+        )
+        for message in self.messages:
+            self._recorder.message(message)
+
+    def _add(self, message: dict[str, Any], **meta: Any) -> None:
+        self.messages.append(message)
+        self._recorder.message(message, **meta)
+
+    def _notice(self, observer: ChatObserver, text: str) -> None:
+        self._recorder.notice(text)
+        observer.on_notice(text)
+
     # -- the turn loop ---------------------------------------------------------
 
     def send(self, user_text: str, observer: ChatObserver) -> None:
         """Run one user turn to completion, reporting progress to `observer`."""
         self._cancel.clear()
-        self.messages.append({"role": "user", "content": user_text})
+        self._ensure_recorded(user_text)
+        self._add({"role": "user", "content": user_text})
         try:
             self._run_turn(observer)
         except Exception as exc:
             logger.exception("Chat turn failed for minion %s: %s", self.minion, exc)
-            observer.on_notice(f"Error: {type(exc).__name__}: {exc}")
+            self._notice(observer, f"Error: {type(exc).__name__}: {exc}")
         finally:
             self._answer_dangling_tool_calls()
             observer.on_assistant_end()
@@ -185,7 +285,7 @@ class ChatSession:
         label = f"chat {self.minion}"
         for round_index in range(MAX_TOOL_ROUNDS):
             if self._cancel.is_set():
-                observer.on_notice("Cancelled.")
+                self._notice(observer, "Cancelled.")
                 return
             self._maybe_compact(observer, label)
 
@@ -196,7 +296,7 @@ class ChatSession:
                 "tool_choice": "auto",
             }
             message, finish_reason = self._complete(payload, label, observer)
-            self.messages.append(message)
+            self._add(message)
 
             tool_calls = message.get("tool_calls") or []
             if finish_reason != "tool_calls" or not tool_calls:
@@ -205,10 +305,10 @@ class ChatSession:
             if not self._run_tool_calls(tool_calls, observer):
                 return
 
-        observer.on_notice(
-            f"Tool-call limit ({MAX_TOOL_ROUNDS} rounds) reached; asking for a summary."
+        self._notice(
+            observer, f"Tool-call limit ({MAX_TOOL_ROUNDS} rounds) reached; asking for a summary."
         )
-        self.messages.append(
+        self._add(
             {
                 "role": "user",
                 "content": (
@@ -220,7 +320,7 @@ class ChatSession:
         message, _ = self._complete(
             {"model": self.llm_cfg.model, "messages": self.messages}, label, observer
         )
-        self.messages.append(message)
+        self._add(message)
 
     def _complete(
         self,
@@ -247,7 +347,7 @@ class ChatSession:
                     exc.response.status_code,
                     label,
                 )
-                observer.on_notice("Endpoint rejected streaming; using buffered responses.")
+                self._notice(observer, "Endpoint rejected streaming; using buffered responses.")
                 self._streaming = False
 
         response = post_with_retry(
@@ -276,15 +376,19 @@ class ChatSession:
             try:
                 arguments = json.loads(function.get("arguments") or "{}")
             except json.JSONDecodeError as exc:
-                self._append_tool_result(tool_call, f"ERROR: unparsable arguments: {exc}")
+                self._append_tool_result(
+                    tool_call, f"ERROR: unparsable arguments: {exc}", name=name, failed=True
+                )
                 continue
             if not isinstance(arguments, dict):
-                self._append_tool_result(tool_call, "ERROR: arguments must be a JSON object")
+                self._append_tool_result(
+                    tool_call, "ERROR: arguments must be a JSON object", name=name, failed=True
+                )
                 continue
 
             if cancelled or self._cancel.is_set():
                 cancelled = True
-                self._append_tool_result(tool_call, INTERRUPTED_RESULT)
+                self._append_tool_result(tool_call, INTERRUPTED_RESULT, name=name, failed=True)
                 continue
 
             observer.on_tool_start(name, arguments)
@@ -298,13 +402,16 @@ class ChatSession:
                     logger.warning("Chat tool %s not runnable for %s: %s", name, self.minion, exc)
                     result = f"ERROR: {exc}"
                     observer.on_tool_end(name, result, failed=True)
-                    self._append_tool_result(tool_call, wrap_untrusted(result, self.nonce))
+                    self._append_tool_result(
+                        tool_call, wrap_untrusted(result, self.nonce), name=name, failed=True
+                    )
                     continue
-                if not observer.request_approval(name, shown):
+                approved = observer.request_approval(name, shown)
+                self._recorder.approval(name, shown, approved)
+                if not approved:
                     observer.on_tool_end(name, "denied by the operator", failed=True)
-                    self._append_tool_result(tool_call, DENIED_RESULT)
+                    self._append_tool_result(tool_call, DENIED_RESULT, name=name, failed=True)
                     continue
-                approved = True
 
             try:
                 result = call_chat_tool(
@@ -318,20 +425,33 @@ class ChatSession:
                 result = f"ERROR: {exc}"
                 failed = True
             observer.on_tool_end(name, result, failed=failed)
-            self._append_tool_result(tool_call, wrap_untrusted(result, self.nonce))
+            self._append_tool_result(
+                tool_call, wrap_untrusted(result, self.nonce), name=name, failed=failed
+            )
 
         if cancelled:
-            observer.on_notice("Cancelled.")
+            self._notice(observer, "Cancelled.")
             return False
         return True
 
-    def _append_tool_result(self, tool_call: dict[str, Any], content: str) -> None:
-        self.messages.append(
+    def _append_tool_result(
+        self,
+        tool_call: dict[str, Any],
+        content: str,
+        *,
+        name: str | None = None,
+        failed: bool = False,
+    ) -> None:
+        if name is None:
+            name = (tool_call.get("function") or {}).get("name") or "<unnamed>"
+        self._add(
             {
                 "role": "tool",
                 "tool_call_id": tool_call.get("id", ""),
                 "content": content,
-            }
+            },
+            tool=name,
+            failed=failed,
         )
 
     def _answer_dangling_tool_calls(self) -> None:
@@ -352,7 +472,7 @@ class ChatSession:
             return
         for tool_call in candidate.get("tool_calls") or []:
             if tool_call.get("id", "") not in answered:
-                self._append_tool_result(tool_call, INTERRUPTED_RESULT)
+                self._append_tool_result(tool_call, INTERRUPTED_RESULT, failed=True)
 
     def _maybe_compact(self, observer: ChatObserver, label: str) -> None:
         budget = self.llm_cfg.context_char_budget
@@ -361,7 +481,7 @@ class ChatSession:
             return
         if len(self.messages) <= COMPACTION_KEEP_HEAD + COMPACTION_KEEP_TAIL:
             return
-        observer.on_notice(f"Context at {chars}/{budget} chars; compacting history.")
+        self._notice(observer, f"Context at {chars}/{budget} chars; compacting history.")
         try:
             self.messages = compact_history(
                 self._client,
@@ -371,6 +491,7 @@ class ChatSession:
                 label,
                 _COMPACTION_CONTINUATION,
             )
+            self._recorder.compaction(self.messages)
         except Exception as exc:
             logger.warning("Compaction failed for %s: %s", label, exc)
-            observer.on_notice(f"Compaction failed: {exc}")
+            self._notice(observer, f"Compaction failed: {exc}")

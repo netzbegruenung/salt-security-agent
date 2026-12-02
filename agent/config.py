@@ -90,6 +90,18 @@ class SmtpConfig:
     use_starttls: bool = True
 
 
+DEFAULT_HISTORY_PATH = "/var/lib/salt-security-agent/history.db"
+
+
+@dataclass
+class HistoryConfig:
+    """SQLite log of every scan, sub-agent and chat conversation."""
+
+    enabled: bool = True
+    database_path: Path = Path(DEFAULT_HISTORY_PATH)
+    retention_days: float | None = None
+
+
 @dataclass
 class Config:
     scanning: ScanningConfig
@@ -98,6 +110,7 @@ class Config:
     celery: CeleryConfig
     subagents: SubagentConfig = field(default_factory=SubagentConfig)
     smtp: SmtpConfig | None = None
+    history: HistoryConfig = field(default_factory=HistoryConfig)
 
 
 def load_config(path: str | Path | None = None) -> Config:
@@ -164,6 +177,18 @@ def load_config(path: str | Path | None = None) -> Config:
             f"allowed values are {sorted(KNOWN_FILE_READS)}"
         )
 
+    hist = raw.get("history", {})
+    retention_days = hist.get("retention_days")
+    if retention_days is not None:
+        retention_days = float(retention_days)
+        if retention_days <= 0:
+            raise ValueError(f"history.retention_days must be positive, got {retention_days!r}")
+    history_cfg = HistoryConfig(
+        enabled=bool(hist.get("enabled", True)),
+        database_path=Path(hist.get("database_path", DEFAULT_HISTORY_PATH)),
+        retention_days=retention_days,
+    )
+
     report_directory = s.get("report_directory")
     return Config(
         scanning=ScanningConfig(
@@ -192,4 +217,5 @@ def load_config(path: str | Path | None = None) -> Config:
         ),
         subagents=subagent_cfg,
         smtp=smtp_cfg,
+        history=history_cfg,
     )

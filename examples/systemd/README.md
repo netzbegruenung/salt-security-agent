@@ -63,3 +63,8 @@ journalctl -u salt-security-agent-beat -f
   (`StateDirectory=`, created by systemd). Set `scanning.report_directory` to a path
   below it, e.g. `/var/lib/salt-security-agent/reports`. If you write logs or reports
   elsewhere, add `ReadWritePaths=` for that location.
+- The conversation history database defaults to
+  `/var/lib/salt-security-agent/history.db`, inside the state directory, and is
+  created owner-only by the worker. To review scans or record chats in the same
+  database, run the chat and history commands as the same user, e.g.
+  `sudo -u salt-security-agent salt-security-agent history`.

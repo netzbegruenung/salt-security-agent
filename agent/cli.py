@@ -96,34 +96,8 @@ def scan(minion: str | None, scan_all: bool, config: str) -> None:
     click.echo(f"Task enqueued. ID: {result.id}")
 
 
-@cli.command()
-@click.argument("minion")
-@click.option("--config", default=DEFAULT_CONFIG_PATH, show_default=True, help="Path to config file.")
-@click.option("--log-file", default=None, help="Write agent logs here instead of discarding them.")
-@click.option("--skip-key-check", is_flag=True, help="Do not check MINION against salt-key.")
-def chat(minion: str, config: str, log_file: str | None, skip_key_check: bool) -> None:
-    """Investigate MINION interactively in a terminal chat.
-
-    Unlike a scan, this session can read arbitrary files from the minion — every such
-    call has to be approved by you before it runs.
-    """
-    os.environ[CONFIG_PATH_ENV_VAR] = config
-
-    from agent.config import load_config
-
-    cfg = load_config()
-
-    if not skip_key_check:
-        from agent.scheduler import _list_accepted_minions
-
-        accepted = _list_accepted_minions()
-        if minion not in accepted:
-            raise click.BadParameter(
-                f"Minion '{minion}' is not in the list of accepted minions.",
-                param_hint="MINION",
-            )
-
-    # curses owns the screen: anything logged to stderr would corrupt it.
+def _route_logs_away_from_terminal(log_file: str | None) -> None:
+    """The TUI owns the screen: anything logged to stderr would corrupt it."""
     root = logging.getLogger()
     for handler in list(root.handlers):
         root.removeHandler(handler)
@@ -135,11 +109,156 @@ def chat(minion: str, config: str, log_file: str | None, skip_key_check: bool) -
     else:
         root.addHandler(logging.NullHandler())
 
-    from agent.chat import ChatSession
-    from agent.chat_ui import run_chat_ui
 
-    session = ChatSession(minion=minion, llm_cfg=cfg.llm, salt_cfg=cfg.salt)
-    run_chat_ui(session)
+def _open_history_store(cfg, *, required: bool):
+    from agent.history import open_store
+
+    if not cfg.history.enabled:
+        if required:
+            raise click.ClickException("Conversation history is disabled ([history] enabled = false).")
+        return None
+    # Catch open_store's warning so it can be shown before the TUI takes the screen.
+    captured: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    history_logger = logging.getLogger("agent.history")
+    capture = _Capture(logging.WARNING)
+    history_logger.addHandler(capture)
+    try:
+        store = open_store(cfg.history)
+    finally:
+        history_logger.removeHandler(capture)
+    if store is None:
+        reason = captured[-1] if captured else f"cannot open {cfg.history.database_path}"
+        if required:
+            raise click.ClickException(reason)
+        click.echo(f"warning: {reason}; this chat will not be recorded.", err=True)
+        click.pause("Press any key to continue…", err=True)
+    return store
+
+
+def _minion_verifier(skip_key_check: bool):
+    if skip_key_check:
+        return None
+
+    def verify(minion: str) -> None:
+        from agent.scheduler import _list_accepted_minions
+
+        if minion not in _list_accepted_minions():
+            raise click.BadParameter(
+                f"Minion '{minion}' is not in the list of accepted minions.",
+                param_hint="MINION",
+            )
+
+    return verify
+
+
+@cli.command()
+@click.argument("minion", required=False)
+@click.option("--resume", "resume_id", type=int, default=None, help="Continue the chat with this conversation ID.")
+@click.option("--config", default=DEFAULT_CONFIG_PATH, show_default=True, help="Path to config file.")
+@click.option("--log-file", default=None, help="Write agent logs here instead of discarding them.")
+@click.option("--skip-key-check", is_flag=True, help="Do not check the minion against salt-key.")
+def chat(
+    minion: str | None,
+    resume_id: int | None,
+    config: str,
+    log_file: str | None,
+    skip_key_check: bool,
+) -> None:
+    """Investigate MINION interactively in a terminal chat.
+
+    Unlike a scan, this session can read arbitrary files from the minion — every such
+    call has to be approved by you before it runs. Without MINION, a search dialog over
+    past conversations opens; --resume continues a past chat directly.
+    """
+    os.environ[CONFIG_PATH_ENV_VAR] = config
+
+    from agent.config import load_config
+
+    cfg = load_config()
+    if minion and resume_id is not None:
+        raise click.UsageError("Pass either MINION or --resume, not both.")
+
+    verify = _minion_verifier(skip_key_check)
+    store = _open_history_store(cfg, required=minion is None)
+
+    from agent.chat import ChatSession, ResumeError
+
+    session = None
+    if minion:
+        if verify is not None:
+            verify(minion)
+    elif resume_id is not None:
+        conversation = store.get_conversation(resume_id)
+        if conversation is None:
+            raise click.ClickException(f"No conversation with ID {resume_id}.")
+        if verify is not None:
+            verify(conversation.minion)
+
+    _route_logs_away_from_terminal(log_file)
+
+    if minion:
+        session = ChatSession(minion=minion, llm_cfg=cfg.llm, salt_cfg=cfg.salt, store=store)
+    elif resume_id is not None:
+        try:
+            session = ChatSession.resume(store, resume_id, cfg.llm, cfg.salt)
+        except ResumeError as exc:
+            raise click.ClickException(str(exc)) from exc
+
+    from agent.tui.app import ChatApp, run_app
+
+    run_app(ChatApp(store, cfg.llm, cfg.salt, session=session, verify_minion=verify))
+
+
+@cli.command()
+@click.option("--minion", default=None, help="Only conversations whose minion ID contains this.")
+@click.option("--since", default=None, help="Time filter: 24h, 7d, today, 2026-11-30, 2026-11-01..2026-11-15.")
+@click.option(
+    "--kind",
+    type=click.Choice(["chat", "scan", "subagent"]),
+    default=None,
+    help="Only this kind of conversation.",
+)
+@click.option("--config", default=DEFAULT_CONFIG_PATH, show_default=True, help="Path to config file.")
+@click.option("--log-file", default=None, help="Write agent logs here instead of discarding them.")
+@click.option("--skip-key-check", is_flag=True, help="Do not check minions against salt-key when resuming.")
+def history(
+    minion: str | None,
+    since: str | None,
+    kind: str | None,
+    config: str,
+    log_file: str | None,
+    skip_key_check: bool,
+) -> None:
+    """Search and review past scans and chats.
+
+    Scans and sub-agent runs open read-only; chats can be continued.
+    """
+    os.environ[CONFIG_PATH_ENV_VAR] = config
+
+    from agent.config import load_config
+
+    cfg = load_config()
+    store = _open_history_store(cfg, required=True)
+    query = " ".join(part for part in (minion, since, f"kind:{kind}" if kind else None) if part)
+
+    _route_logs_away_from_terminal(log_file)
+
+    from agent.tui.app import ChatApp, run_app
+
+    run_app(
+        ChatApp(
+            store,
+            cfg.llm,
+            cfg.salt,
+            history_query=query,
+            verify_minion=_minion_verifier(skip_key_check),
+        )
+    )
 
 
 @cli.command("flush-queue")
