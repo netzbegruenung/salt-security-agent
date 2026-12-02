@@ -202,16 +202,31 @@ def chat(
     _route_logs_away_from_terminal(log_file)
 
     if minion:
-        session = ChatSession(minion=minion, llm_cfg=cfg.llm, salt_cfg=cfg.salt, store=store)
+        session = ChatSession(
+            minion=minion,
+            llm_cfg=cfg.llm,
+            salt_cfg=cfg.salt,
+            store=store,
+            lookup_cfg=cfg.lookups,
+        )
     elif resume_id is not None:
         try:
-            session = ChatSession.resume(store, resume_id, cfg.llm, cfg.salt)
+            session = ChatSession.resume(store, resume_id, cfg.llm, cfg.salt, cfg.lookups)
         except ResumeError as exc:
             raise click.ClickException(str(exc)) from exc
 
     from agent.tui.app import ChatApp, run_app
 
-    run_app(ChatApp(store, cfg.llm, cfg.salt, session=session, verify_minion=verify))
+    run_app(
+        ChatApp(
+            store,
+            cfg.llm,
+            cfg.salt,
+            lookup_cfg=cfg.lookups,
+            session=session,
+            verify_minion=verify,
+        )
+    )
 
 
 @cli.command()
@@ -255,6 +270,7 @@ def history(
             store,
             cfg.llm,
             cfg.salt,
+            lookup_cfg=cfg.lookups,
             history_query=query,
             verify_minion=_minion_verifier(skip_key_check),
         )

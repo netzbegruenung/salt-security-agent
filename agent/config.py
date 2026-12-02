@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -90,6 +91,19 @@ class SmtpConfig:
     use_starttls: bool = True
 
 
+@dataclass
+class LookupConfig:
+    """DNS and RDAP lookups the interactive chat runs from the Salt master.
+
+    Every lookup is approved by the operator per call. `nameservers` replaces the
+    system resolver, e.g. with an internal one, so queries for indicators do not
+    leave through whatever /etc/resolv.conf points at.
+    """
+
+    nameservers: tuple[str, ...] = ()
+    timeout_seconds: float = 10.0
+
+
 DEFAULT_HISTORY_PATH = "/var/lib/salt-security-agent/history.db"
 
 
@@ -111,6 +125,7 @@ class Config:
     subagents: SubagentConfig = field(default_factory=SubagentConfig)
     smtp: SmtpConfig | None = None
     history: HistoryConfig = field(default_factory=HistoryConfig)
+    lookups: LookupConfig = field(default_factory=LookupConfig)
 
 
 def load_config(path: str | Path | None = None) -> Config:
@@ -189,6 +204,22 @@ def load_config(path: str | Path | None = None) -> Config:
         retention_days=retention_days,
     )
 
+    lookups = raw.get("lookups", {})
+    nameservers = lookups.get("nameservers", [])
+    if not isinstance(nameservers, list) or not all(isinstance(n, str) for n in nameservers):
+        raise ValueError("lookups.nameservers must be a list of IP address strings")
+    for nameserver in nameservers:
+        try:
+            ipaddress.ip_address(nameserver)
+        except ValueError:
+            raise ValueError(
+                f"lookups.nameservers entries must be IP addresses, got {nameserver!r}"
+            ) from None
+    lookup_timeout = float(lookups.get("timeout_seconds", 10.0))
+    if lookup_timeout <= 0:
+        raise ValueError(f"lookups.timeout_seconds must be positive, got {lookup_timeout!r}")
+    lookup_cfg = LookupConfig(nameservers=tuple(nameservers), timeout_seconds=lookup_timeout)
+
     report_directory = s.get("report_directory")
     return Config(
         scanning=ScanningConfig(
@@ -218,4 +249,5 @@ def load_config(path: str | Path | None = None) -> Config:
         subagents=subagent_cfg,
         smtp=smtp_cfg,
         history=history_cfg,
+        lookups=lookup_cfg,
     )

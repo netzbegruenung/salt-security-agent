@@ -9,6 +9,7 @@ dependencies = [
     "celery[redis]>=5.3",
     "httpx>=0.27",
     "click>=8.1",
+    "dnspython>=2.6",
     "redis>=5.0",
     "textual>=8.0",
 ]

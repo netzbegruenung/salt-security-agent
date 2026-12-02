@@ -2,11 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent.config import KNOWN_FILE_READS, SaltConfig
+from agent.config import KNOWN_FILE_READS, LookupConfig, SaltConfig
+from agent.tools.lookup_tools import (
+    DNS_RECORD_TYPES,
+    dns_lookup,
+    prepare_lookup,
+    reverse_dns,
+    whois_lookup,
+)
 from agent.tools.repo_tools import grep_repo, list_repo_files, read_repo_file
 from agent.tools.minion_tools import (
     DEFAULT_GREP_MATCHES,
     DEFAULT_READ_LINES,
+    MAX_CONNECTION_ROWS,
     MAX_GREP_MATCHES,
     MAX_READ_LINES,
     file_minion,
@@ -15,7 +23,9 @@ from agent.tools.minion_tools import (
     get_failed_services,
     get_last_logins,
     get_listening_ports,
+    get_network_connections,
     get_os_info,
+    get_process_details,
     get_running_services,
     get_salt_grains,
     get_suid_files,
@@ -25,7 +35,9 @@ from agent.tools.minion_tools import (
     ls_minion,
     read_file_minion,
     resolve_path_minion,
+    stat_file_minion,
     validate_path,
+    verify_packages,
 )
 
 # Read-only inspection tools. Available to the main agent and to sub-agents alike;
@@ -226,6 +238,67 @@ INVESTIGATION_TOOLS = [
             "parameters": {"type": "object", "properties": {}, "required": []},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_network_connections",
+            "description": (
+                "Return established TCP connections and connected UDP sockets on the minion "
+                "with the owning process (ss -tunpe state established) and the same SCOPE "
+                "column as get_listening_ports. Use it to spot unexpected outbound "
+                "connections such as command-and-control channels or exfiltration. Capped "
+                f"at {MAX_CONNECTION_ROWS} rows."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_process_details",
+            "description": (
+                "Inspect one process on the minion via /proc: executable path (a '(deleted)' "
+                "suffix means the binary was removed after it started — a common malware "
+                "trait), SHA-256 of the running executable, command line, working and root "
+                "directory, cgroup, parent chain up to PID 1, open file descriptors and its "
+                "sockets. The process environment is not read."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pid": {
+                        "type": "integer",
+                        "description": "Process ID on the minion (from the process list or ss output).",
+                    }
+                },
+                "required": ["pid"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "verify_packages",
+            "description": (
+                "Compare installed files on the minion against the package manager's "
+                "checksums (dpkg --verify or rpm -Va) to find tampered system files. "
+                "Without `path`, verifies every package and lists only deviations; this "
+                "takes minutes and may be cut off on large systems. With `path` (fast), "
+                "names the package that owns that file and verifies only that package; a "
+                "file no package owns is reported as NOT OWNED."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Optional absolute path of a file whose owning package to check.",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
 ]
 
 # Chat-only tools. These pull arbitrary file content off a minion, so they are
@@ -302,15 +375,121 @@ CHAT_ONLY_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "stat_file_minion",
+            "description": (
+                "Return `stat` metadata (size, mode, owner, access/modify/change/birth "
+                "times) and the SHA-256 of one regular file on the Salt minion, for "
+                "timelines and comparing against known-good copies. Every call requires "
+                "the operator's explicit approval."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path of the file on the minion.",
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
 ]
 
+# Chat-only lookups that run on the Salt master, not on the minion, and contact
+# external DNS and RDAP servers. Those servers learn which indicator is being
+# investigated, so every call is approved by the operator like the file tools.
+LOOKUP_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "dns_lookup",
+            "description": (
+                "Resolve a DNS record from the Salt master (not the minion). Use it to see "
+                "where a domain found on the minion points, its mail servers or "
+                "nameservers, or TXT records. For PTR, `name` may be an IP address. The "
+                "query is visible to resolvers and to the authoritative nameservers of the "
+                "domain, which an attacker may control. Every call requires the operator's "
+                "explicit approval."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Hostname or domain to resolve (or an IP address for PTR).",
+                    },
+                    "record_type": {
+                        "type": "string",
+                        "enum": list(DNS_RECORD_TYPES),
+                        "description": "Record type. Defaults to A.",
+                    },
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reverse_dns",
+            "description": (
+                "Reverse-resolve an IP address (PTR) from the Salt master and check whether "
+                "each returned name resolves back to the same address. A PTR name that is "
+                "not forward-confirmed was set by whoever controls the reverse zone and "
+                "proves nothing. Every call requires the operator's explicit approval."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "ip": {"type": "string", "description": "IPv4 or IPv6 address."},
+                },
+                "required": ["ip"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "whois_lookup",
+            "description": (
+                "Look up registration data (RDAP, the successor of whois) from the Salt "
+                "master. For a public IP: network range, owning organisation, country and "
+                "abuse contact. For an AS number (e.g. AS3320): its holder. For a domain: "
+                "registrar, registration and expiry dates, nameservers and status — a very "
+                "recently registered domain is a strong warning sign. Private and reserved "
+                "addresses are refused. Some ccTLD registries offer no RDAP service. "
+                "Every call requires the operator's explicit approval."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Public IP address, AS number, or domain name.",
+                    },
+                },
+                "required": ["target"],
+            },
+        },
+    },
+]
+
+LOOKUP_TOOL_NAMES = frozenset(tool["function"]["name"] for tool in LOOKUP_TOOLS)
+
 # The full toolset offered in the interactive chat: read-only inspection plus the
-# two approval-gated file tools. No reporting, alerting, or delegation.
-CHAT_TOOLS = INVESTIGATION_TOOLS + CHAT_ONLY_TOOLS
+# approval-gated file and lookup tools. No reporting, alerting, or delegation.
+CHAT_TOOLS = INVESTIGATION_TOOLS + CHAT_ONLY_TOOLS + LOOKUP_TOOLS
 
 # Tools the operator must approve on every single call. Derived from the schema
-# list, so a tool added to CHAT_ONLY_TOOLS is gated without further bookkeeping.
-APPROVAL_REQUIRED_TOOLS = frozenset(tool["function"]["name"] for tool in CHAT_ONLY_TOOLS)
+# lists, so a tool added to CHAT_ONLY_TOOLS or LOOKUP_TOOLS is gated without
+# further bookkeeping.
+APPROVAL_REQUIRED_TOOLS = frozenset(
+    tool["function"]["name"] for tool in CHAT_ONLY_TOOLS + LOOKUP_TOOLS
+)
 
 # Inspection tools that read one fixed file on the minion, and which file that is
 # (entries of `agent.config.KNOWN_FILE_READS`). Without the operator's consent the
@@ -355,16 +534,20 @@ def prepare_approval(
     name: str,
     arguments: dict[str, Any],
     minion: str,
+    lookup_cfg: LookupConfig | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Turn a gated call into what will run and what the operator is shown.
 
     Returns `(call_arguments, shown)`. For the file tools the path is resolved on
     the minion first, so `shown` names the real file behind any symlink and
-    `call_arguments` targets exactly that file. Raises ValueError if the path is
-    unusable; the operator is then not asked at all.
+    `call_arguments` targets exactly that file. Lookups are validated on the
+    master and `shown` names the server that will learn about the query. Raises
+    ValueError if the call is unusable; the operator is then not asked at all.
     """
     if name in FIXED_FILE_READS:
         return arguments, {"reads": FIXED_FILE_READS[name]}
+    if name in LOOKUP_TOOL_NAMES:
+        return prepare_lookup(name, arguments, lookup_cfg or LookupConfig())
 
     requested = validate_path(arguments.get("path"))
     resolved = resolve_path_minion(minion, requested)
@@ -595,6 +778,12 @@ def call_investigation_tool(
         return get_containers(minion)
     if name == "get_support_status":
         return get_support_status(minion)
+    if name == "get_network_connections":
+        return get_network_connections(minion)
+    if name == "get_process_details":
+        return get_process_details(minion, arguments.get("pid"))
+    if name == "verify_packages":
+        return verify_packages(minion, arguments.get("path"))
     return None
 
 
@@ -604,13 +793,15 @@ def call_chat_tool(
     minion: str,
     salt_cfg: SaltConfig,
     operator_approved: bool = False,
+    lookup_cfg: LookupConfig | None = None,
 ) -> str | None:
     """Dispatch a tool available in the interactive chat.
 
-    Kept separate from `call_investigation_tool` so the chat-only file tools stay
-    unreachable from the scan and sub-agent loops, which call that function directly.
-    The file tools run only with `operator_approved`, and expect the canonical path
-    produced by `prepare_approval`.
+    Kept separate from `call_investigation_tool` so the chat-only file and lookup
+    tools stay unreachable from the scan and sub-agent loops, which call that
+    function directly. Those tools run only with `operator_approved`; the file tools
+    expect the canonical path and the lookups the normalised arguments produced by
+    `prepare_approval`.
     """
     result = call_investigation_tool(name, arguments, minion, salt_cfg, operator_approved)
     if result is None and name in APPROVAL_REQUIRED_TOOLS and not operator_approved:
@@ -631,4 +822,13 @@ def call_chat_tool(
             arguments["path"],
             max_matches=arguments.get("max_matches"),
         )
+    if name == "stat_file_minion":
+        return stat_file_minion(minion, arguments["path"])
+    lookup_cfg = lookup_cfg or LookupConfig()
+    if name == "dns_lookup":
+        return dns_lookup(arguments["name"], arguments.get("record_type"), lookup_cfg)
+    if name == "reverse_dns":
+        return reverse_dns(arguments["ip"], lookup_cfg)
+    if name == "whois_lookup":
+        return whois_lookup(arguments["target"], lookup_cfg, server=arguments.get("server"))
     return None

@@ -41,15 +41,15 @@ def validate_minion(minion: str) -> str:
     return minion
 
 
-def salt_run(minion: str, command: str) -> str:
+def salt_run(minion: str, command: str, salt_timeout: int = SALT_CLI_TIMEOUT) -> str:
     validate_minion(minion)
     if _SALT_KWARG_LEADER.match(command):
         command = f":; {command}"
     result = subprocess.run(
-        ["salt", "-t", str(SALT_CLI_TIMEOUT), minion, "cmd.run", command, "--out=txt"],
+        ["salt", "-t", str(salt_timeout), minion, "cmd.run", command, "--out=txt"],
         capture_output=True,
         text=True,
-        timeout=SUBPROCESS_TIMEOUT,
+        timeout=SUBPROCESS_TIMEOUT + max(0, salt_timeout - SALT_CLI_TIMEOUT),
     )
     # Salt passes the remote exit code through, so a non-zero return says nothing
     # about whether the command produced usable output -- `find`, `grep` and
@@ -295,6 +295,33 @@ def get_failed_services(minion: str) -> str:
     )
 
 
+# Appends a SCOPE column to `ss -p` output, derived from the owning PID's cgroup:
+# host, container:<id>, host-portmap->container, or unknown (no PID visible).
+_SS_SCOPE_AWK = (
+    'NR==1{print $0"  SCOPE";next}'
+    'function classify(l){'
+    'if(match(l,/(docker|libpod|crio|cri-containerd)-[0-9a-f]{6,}/))'
+    '{id=substr(l,RSTART,RLENGTH);sub(/^[a-z-]+-/,"",id);'
+    'return "container:" substr(id,1,12)}'
+    'if(l~/kubepods|\\/lxc\\/|lxc\\.payload|\\/docker\\/[0-9a-f]/)return "container";'
+    'return ""}'
+    '{scope="";comm="";'
+    'if(match($0,/"[^"]+"/))comm=substr($0,RSTART+1,RLENGTH-2);'
+    'if(match($0,/cgroup:[^ ]+/))scope=classify(substr($0,RSTART,RLENGTH));'
+    'if(scope==""&&match($0,/pid=[0-9]+/)){'
+    'pid=substr($0,RSTART+4,RLENGTH-4);cg="/proc/" pid "/cgroup";'
+    'while((getline l<cg)>0){scope=classify(l);if(scope!="")break}'
+    'close(cg)}'
+    'if(scope=="")scope=($0~/cgroup:|pid=/)?"host":"unknown";'
+    'if(scope=="host"&&(comm=="docker-proxy"||comm=="rootlesskit"||comm=="slirp4netns"))'
+    'scope="host-portmap->container";'
+    'print $0"  "scope}'
+)
+
+# Row cap for `get_network_connections`; busy servers hold thousands of sockets.
+MAX_CONNECTION_ROWS = 1000
+
+
 def get_listening_ports(minion: str) -> str:
     """Return TCP and UDP listening sockets with associated processes (ss -tulpen).
 
@@ -303,26 +330,6 @@ def get_listening_ports(minion: str) -> str:
     a host daemon on all host interfaces, and raw `ss` output cannot tell them
     apart.
     """
-    awk = (
-        'NR==1{print $0"  SCOPE";next}'
-        'function classify(l){'
-        'if(match(l,/(docker|libpod|crio|cri-containerd)-[0-9a-f]{6,}/))'
-        '{id=substr(l,RSTART,RLENGTH);sub(/^[a-z-]+-/,"",id);'
-        'return "container:" substr(id,1,12)}'
-        'if(l~/kubepods|\\/lxc\\/|lxc\\.payload|\\/docker\\/[0-9a-f]/)return "container";'
-        'return ""}'
-        '{scope="";comm="";'
-        'if(match($0,/"[^"]+"/))comm=substr($0,RSTART+1,RLENGTH-2);'
-        'if(match($0,/cgroup:[^ ]+/))scope=classify(substr($0,RSTART,RLENGTH));'
-        'if(scope==""&&match($0,/pid=[0-9]+/)){'
-        'pid=substr($0,RSTART+4,RLENGTH-4);cg="/proc/" pid "/cgroup";'
-        'while((getline l<cg)>0){scope=classify(l);if(scope!="")break}'
-        'close(cg)}'
-        'if(scope=="")scope=($0~/cgroup:|pid=/)?"host":"unknown";'
-        'if(scope=="host"&&(comm=="docker-proxy"||comm=="rootlesskit"||comm=="slirp4netns"))'
-        'scope="host-portmap->container";'
-        'print $0"  "scope}'
-    )
     legend = (
         "echo '--- legend: SCOPE column ---'; "
         "echo 'host                  = process runs directly on the host; "
@@ -335,7 +342,181 @@ def get_listening_ports(minion: str) -> str:
         "echo 'unknown               = no owning PID visible (ss lacked permission)'; "
         "echo; "
     )
-    return salt_run(minion, f"{legend}ss -tulpen | awk '{awk}'")
+    return salt_run(minion, f"{legend}ss -tulpen | awk '{_SS_SCOPE_AWK}'")
+
+
+def get_network_connections(minion: str) -> str:
+    """Return established TCP connections and connected UDP sockets (ss -tunpe).
+
+    The counterpart of `get_listening_ports` for traffic already flowing, which is
+    where command-and-control channels and exfiltration show up. Rows carry the
+    same SCOPE column and are capped at MAX_CONNECTION_ROWS.
+    """
+    legend = (
+        "echo '--- legend ---'; "
+        "echo 'Local Address:Port = this host; Peer Address:Port = the remote end'; "
+        "echo 'SCOPE host = owned by a host process; container:<id> = owned by a process "
+        "in that container; unknown = no owning PID visible'; "
+        "echo; "
+    )
+    cap = (
+        f"awk 'NR<={MAX_CONNECTION_ROWS + 1}{{print}} "
+        f'NR=={MAX_CONNECTION_ROWS + 2}{{print "... [stopped at {MAX_CONNECTION_ROWS} connections]"}}\''
+    )
+    output = salt_run(
+        minion,
+        f"{legend}ss -tunpe state established | awk '{_SS_SCOPE_AWK}' | {cap}",
+    )
+    return _truncate(output, MAX_READ_CHARS, "connection list")
+
+
+# Linux never hands out PIDs above 2^22 (PID_MAX_LIMIT).
+_MAX_PID = 4_194_304
+
+
+def validate_pid(pid: object) -> int:
+    if isinstance(pid, bool):
+        raise ValueError(f"pid must be a positive integer, got {pid!r}")
+    try:
+        value = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise ValueError(f"pid must be a positive integer, got {pid!r}") from None
+    if isinstance(pid, float) and pid != value:
+        raise ValueError(f"pid must be a positive integer, got {pid!r}")
+    if not 0 < value <= _MAX_PID:
+        raise ValueError(f"pid out of range: {pid!r}")
+    return value
+
+
+def get_process_details(minion: str, pid: object) -> str:
+    """Return what /proc knows about one process, for triaging a suspicious PID.
+
+    Binary path (a `(deleted)` suffix means the file was removed after start, a
+    common trait of dropped malware), SHA-256 of the running image, command line,
+    working and root directory, cgroup, parent chain, open file descriptors and
+    sockets. The environment is deliberately not read: it routinely holds secrets.
+    """
+    number = validate_pid(pid)
+    script = (
+        f"d=/proc/{number}; "
+        f'[ -d "$d" ] || {{ echo "ERROR: no such process: {number}"; exit 0; }}; '
+        "echo '--- process ---'; "
+        f"ps -o pid,ppid,user,lstart,etime,stat,comm -p {number}; "
+        "echo '--- status ---'; "
+        "grep -E '^(Name|State|Uid|Gid|PPid|NSpid|Threads|Seccomp|CapEff):' \"$d/status\"; "
+        "echo '--- exe ---'; readlink \"$d/exe\" 2>&1; "
+        "echo '--- exe sha256 ---'; timeout 20 sha256sum \"$d/exe\" 2>&1 | cut -d' ' -f1; "
+        "echo '--- cmdline ---'; tr '\\000' ' ' < \"$d/cmdline\" | cut -c1-4000; echo; "
+        "echo '--- cwd ---'; readlink \"$d/cwd\" 2>&1; "
+        "echo '--- root ---'; readlink \"$d/root\" 2>&1; "
+        "echo '--- cgroup ---'; head -n 20 \"$d/cgroup\"; "
+        "echo '--- parent chain ---'; "
+        f"c={number}; i=0; "
+        'while [ "$c" -gt 1 ] && [ "$i" -lt 30 ]; do '
+        "c=$(awk '/^PPid:/{print $2}' /proc/$c/status 2>/dev/null); "
+        '[ -n "$c" ] || break; '
+        'ps -o pid=,user=,args= -p "$c" | cut -c1-300; i=$((i+1)); done; '
+        "echo '--- open file descriptors ---'; "
+        'n=0; for f in "$d"/fd/*; do [ -e "$f" ] || [ -L "$f" ] || continue; '
+        'n=$((n+1)); [ "$n" -le 300 ] || { echo "... [more descriptors omitted]"; break; }; '
+        'printf "%s -> %s\\n" "${f##*/}" "$(readlink "$f")"; done; '
+        "echo '--- sockets ---'; "
+        f"ss -tunap 2>/dev/null | grep -E 'pid={number},' | head -n 200"
+    )
+    return _truncate(salt_run(minion, script), MAX_READ_CHARS, "process details")
+
+
+# Verifying every installed package hashes every packaged file and takes minutes
+# on a typical server, so that mode gets its own, longer salt timeout. The command
+# on the minion stops first, so partial results still come back.
+_VERIFY_TIMEOUT = 35
+_VERIFY_ALL_TIMEOUT = 240
+_VERIFY_ALL_SALT_TIMEOUT = _VERIFY_ALL_TIMEOUT + 15
+_VERIFY_MAX_LINES = 500
+
+
+def verify_packages(minion: str, path: object = None) -> str:
+    """Check installed files against the package manager's checksums.
+
+    Without `path`, verifies every installed package (`dpkg --verify` or `rpm -Va`)
+    and reports only deviations. With `path`, names the package owning that file
+    and verifies just that package; an unowned file under a system directory is a
+    finding in itself.
+    """
+    if path is None or path == "":
+        script = (
+            "if command -v dpkg >/dev/null 2>&1; then "
+            "echo '--- dpkg --verify (only deviations are listed) ---'; "
+            "echo 'legend: ??5?????? = checksum differs from the package; "
+            "c = config file, where changes are expected; missing = file deleted'; "
+            f"out=$(timeout {_VERIFY_ALL_TIMEOUT} dpkg --verify 2>&1); rc=$?; "
+            "elif command -v rpm >/dev/null 2>&1; then "
+            "echo '--- rpm -Va (only deviations are listed) ---'; "
+            "echo 'legend: S size, M mode, 5 digest, U user, G group, T mtime differ; "
+            "c = config file, where changes are expected; missing = file deleted'; "
+            f"out=$(timeout {_VERIFY_ALL_TIMEOUT} rpm -Va 2>&1); rc=$?; "
+            "else echo 'ERROR: neither dpkg nor rpm found'; exit 0; fi; "
+            'if [ -z "$out" ]; then echo "(no deviations)"; '
+            f'else printf "%s\\n" "$out" | head -n {_VERIFY_MAX_LINES}; fi; '
+            f'[ "$rc" = 124 ] && echo "... [verification timed out after {_VERIFY_ALL_TIMEOUT} s; '
+            'results are incomplete]"; '
+            f'[ "$(printf "%s\\n" "$out" | wc -l)" -gt {_VERIFY_MAX_LINES} ] && '
+            f'echo "... [stopped at {_VERIFY_MAX_LINES} lines]"; exit 0'
+        )
+        return salt_run(minion, script, salt_timeout=_VERIFY_ALL_SALT_TIMEOUT)
+
+    validate_path(path)
+    # On merged-/usr systems /bin, /sbin and /lib are symlinks into /usr, but dpkg
+    # records whichever spelling the package shipped. Try the path as given, its
+    # resolved form, and the /usr-toggled variant of both before calling a file
+    # unowned: a false "NOT OWNED" would look like a planted binary.
+    script = (
+        f"p={shlex.quote(path)}; "
+        '[ -e "$p" ] || [ -L "$p" ] || echo "NOTE: $p does not exist on the minion"; '
+        "if command -v dpkg >/dev/null 2>&1; then "
+        'r=$(realpath -m -- "$p" 2>/dev/null); o=; '
+        'for c in "$p" "$r"; do [ -n "$c" ] || continue; '
+        'case "$c" in /usr/*) a="${c#/usr}";; *) a="/usr$c";; esac; '
+        'for q in "$c" "$a"; do o=$(dpkg -S "$q" 2>/dev/null) && [ -n "$o" ] && break 2; o=; done; '
+        "done; "
+        'if [ -z "$o" ]; then echo "NOT OWNED: no installed package contains $p'
+        ' (also tried its resolved and /usr-merged forms)"; exit 0; fi; '
+        'echo "--- owner (dpkg -S) ---"; printf "%s\\n" "$o"; '
+        "pkgs=$(printf '%s\\n' \"$o\" | grep -v '^diversion ' | sed -n 's/: \\/.*//p' "
+        "| tr ',' ' ' | head -n 5); "
+        'for k in $pkgs; do echo "--- dpkg --verify $k (only deviations are listed) ---"; '
+        f'r=$(timeout {_VERIFY_TIMEOUT} dpkg --verify "$k" 2>&1); '
+        '[ -n "$r" ] && printf "%s\\n" "$r" | head -n 200 || echo "(no deviations)"; done; '
+        "elif command -v rpm >/dev/null 2>&1; then "
+        'o=$(rpm -qf -- "$p" 2>&1); '
+        'case "$o" in *"not owned"*|*"No such file"*) echo "NOT OWNED: $o"; exit 0;; esac; '
+        'echo "--- owner (rpm -qf) ---"; printf "%s\\n" "$o"; '
+        'for k in $(printf "%s\\n" "$o" | head -n 5); do echo "--- rpm -V $k ---"; '
+        f'r=$(timeout {_VERIFY_TIMEOUT} rpm -V "$k" 2>&1); '
+        '[ -n "$r" ] && printf "%s\\n" "$r" | head -n 200 || echo "(no deviations)"; done; '
+        "else echo 'ERROR: neither dpkg nor rpm found'; fi"
+    )
+    return salt_run(minion, script)
+
+
+def stat_file_minion(minion: str, path: str) -> str:
+    """Return `stat` metadata and the SHA-256 of one regular file on the minion.
+
+    Chat-only and operator-approved: hashing reads the whole file. `path` must be
+    canonical (see `resolve_path_minion`).
+    """
+    validate_path(path)
+    script = (
+        f"p={shlex.quote(path)}; "
+        + _CANONICAL_FILE_GUARD
+        + "echo '--- stat ---'; stat -- \"$p\"; "
+        "echo '--- sha256 ---'; "
+        'h=$(timeout 30 sha256sum -- "$p" 2>&1); rc=$?; '
+        'if [ "$rc" = 124 ]; then echo "(hashing timed out after 30 s)"; '
+        'elif [ "$rc" != 0 ]; then printf "%s\\n" "$h"; '
+        'else printf "%s\\n" "${h%% *}"; fi'
+    )
+    return salt_run(minion, script)
 
 
 def get_suid_files(minion: str) -> str:

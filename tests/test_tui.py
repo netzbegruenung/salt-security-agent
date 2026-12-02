@@ -121,7 +121,7 @@ async def _wait_for(pilot, condition, timeout: float = 5.0) -> None:
 async def test_chat_turn_with_approval(monkeypatch, store, llm_cfg, salt_cfg) -> None:
     monkeypatch.setattr(ChatScreen, "approval_grace", 0.0)
     monkeypatch.setattr(chat_module, "approval_required", lambda name, cfg: name == "read_file_minion")
-    monkeypatch.setattr(chat_module, "prepare_approval", lambda n, a, m: (a, {"file": a["path"]}))
+    monkeypatch.setattr(chat_module, "prepare_approval", lambda n, a, m, *_: (a, {"file": a["path"]}))
     monkeypatch.setattr(chat_module, "call_chat_tool", lambda *a, **k: "PermitRootLogin [bold]no[/bold]")
     replies = [
         (

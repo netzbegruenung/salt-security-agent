@@ -159,7 +159,7 @@ def gated_tools(monkeypatch):
     monkeypatch.setattr(
         chat_module,
         "prepare_approval",
-        lambda name, arguments, minion: (arguments, {"file": arguments["path"]}),
+        lambda name, arguments, minion, *_: (arguments, {"file": arguments["path"]}),
     )
     monkeypatch.setattr(chat_module, "call_chat_tool", lambda *a, **k: "PermitRootLogin no")
 
