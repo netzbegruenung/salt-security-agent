@@ -370,6 +370,15 @@ minion ID and understands time filters (`today`, `yesterday`, `30m`, `24h`, `7d`
   to the same record. `salt-security-agent chat --resume <id>` does the same directly.
 - **scans and sub-agents open read-only**, with the system prompt, every tool call
   and its output, links to the scan's sub-agents, and the report.
+- **running scans and sub-agents are followed live**: the title shows `● live`, every
+  tool call appears as the worker records it (its output fills in when it returns), and
+  the report is appended when the scan ends. The view sticks to the bottom; scroll up to
+  read in peace, press `end` to follow again. A sub-agent link opens that sub-agent live
+  too.
+
+The list refreshes itself every few seconds, so new scans and status changes show up
+while it is open. A worker that was killed mid-scan leaves its scan `running`; such a
+scan is followed but never ends.
 
 The database contains whatever the agent read from your minions — process lists, file
 contents you approved in chats, sub-agent findings — so treat it as sensitive. It is

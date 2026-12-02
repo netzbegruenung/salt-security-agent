@@ -259,10 +259,12 @@ class HistoryStore:
             ).fetchall()
         return [Conversation.from_row(row) for row in rows]
 
-    def events(self, conversation_id: int) -> list[Event]:
+    def events(self, conversation_id: int, *, after: int = 0) -> list[Event]:
+        """Events of a conversation in order; `after` skips those up to that event id."""
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM events WHERE conversation_id = ? ORDER BY id", (conversation_id,)
+                "SELECT * FROM events WHERE conversation_id = ? AND id > ? ORDER BY id",
+                (conversation_id, after),
             ).fetchall()
         return [
             Event(

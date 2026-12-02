@@ -236,17 +236,31 @@ def _user_widget(text: str) -> Widget:
     return UserMessage(prompt_text(text))
 
 
-def widgets_from_events(
-    events_: list[Event],
-    *,
-    include_system: bool,
-    link_subagents: bool,
-) -> list[Widget]:
-    """Rebuild a transcript from the stored log."""
-    widgets: list[Widget] = []
-    calls: dict[str, ToolCall] = {}
+class TranscriptBuilder:
+    """Turns stored events into widgets, batch by batch.
 
-    for event in events_:
+    Remembers tool calls still waiting for their result, so a live conversation can be
+    fed whatever was recorded since the last batch.
+    """
+
+    def __init__(self, *, include_system: bool, link_subagents: bool) -> None:
+        self.include_system = include_system
+        self.link_subagents = link_subagents
+        self.last_event_id = 0
+        self._calls: dict[str, ToolCall] = {}
+
+    def feed(self, events_: list[Event]) -> list[Widget]:
+        """New widgets for `events_`. Results of earlier calls update those widgets in place."""
+        widgets: list[Widget] = []
+        for event in events_:
+            self.last_event_id = max(self.last_event_id, event.id)
+            self._add(event, widgets)
+        return widgets
+
+    def _add(self, event: Event, widgets: list[Widget]) -> None:
+        include_system = self.include_system
+        link_subagents = self.link_subagents
+        calls = self._calls
         data = event.data
         if event.type == "message":
             message = data.get("message") or {}
@@ -261,7 +275,7 @@ def widgets_from_events(
             elif role == "user":
                 if meta.get("auto"):
                     # Written by the chat loop itself; the notice before it says what happened.
-                    continue
+                    return
                 if content.startswith("# Investigation So Far (Compacted)"):
                     widgets.append(Foldable("context compacted — summary", content, classes="system"))
                 else:
@@ -296,7 +310,16 @@ def widgets_from_events(
             widgets.append(Notice(f"! history compacted to {len(data.get('messages') or [])} messages"))
         elif event.type == "subagent" and link_subagents:
             widgets.append(SubagentLink(int(data["conversation_id"]), data.get("title", "")))
-    return widgets
+
+
+def widgets_from_events(
+    events_: list[Event],
+    *,
+    include_system: bool,
+    link_subagents: bool,
+) -> list[Widget]:
+    """Rebuild a transcript from the stored log."""
+    return TranscriptBuilder(include_system=include_system, link_subagents=link_subagents).feed(events_)
 
 
 def describe(conversation: Conversation) -> str:
