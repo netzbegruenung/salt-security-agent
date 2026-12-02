@@ -22,7 +22,7 @@ from textual.screen import Screen
 from textual.widgets import Static
 
 from agent.chat import ChatSession
-from agent.config import LLMConfig, SaltConfig
+from agent.config import LLMConfig, LookupConfig, SaltConfig
 from agent.history import KIND_CHAT, HistoryStore
 from agent.tui.input import ChatInput
 from agent.tui.screens import APPROVAL_GRACE_SECONDS, ApprovalScreen, HistoryScreen, ViewerScreen
@@ -366,6 +366,7 @@ class ChatApp(App[None]):
         llm_cfg: LLMConfig,
         salt_cfg: SaltConfig,
         *,
+        lookup_cfg: LookupConfig | None = None,
         session: ChatSession | None = None,
         history_query: str = "",
         verify_minion: Callable[[str], None] | None = None,
@@ -374,6 +375,7 @@ class ChatApp(App[None]):
         self.store = store
         self.llm_cfg = llm_cfg
         self.salt_cfg = salt_cfg
+        self.lookup_cfg = lookup_cfg
         self.initial_session = session
         self.history_query = history_query
         self.verify_minion = verify_minion
@@ -440,7 +442,9 @@ class ChatApp(App[None]):
         try:
             if self.verify_minion is not None:
                 self.verify_minion(conversation.minion)
-            session = ChatSession.resume(self.store, conversation_id, self.llm_cfg, self.salt_cfg)
+            session = ChatSession.resume(
+                self.store, conversation_id, self.llm_cfg, self.salt_cfg, self.lookup_cfg
+            )
         except Exception as exc:
             self.notify(f"cannot resume #{conversation_id}: {exc}", severity="error", timeout=8)
             return False

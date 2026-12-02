@@ -100,6 +100,11 @@ use_starttls = true  # STARTTLS; set false for implicit TLS / SMTPS (typically p
 enabled = true
 database_path = "/var/lib/salt-security-agent/history.db"
 # retention_days = 90   # delete older conversations; default: keep forever
+
+# Optional. DNS and whois lookups in the interactive chat; see "Lookups".
+[lookups]
+# nameservers = ["10.0.0.53"]  # default: the master's system resolver
+timeout_seconds = 10
 ```
 
 ### File-read consent
@@ -185,17 +190,24 @@ reports that failure to the main agent rather than aborting the scan.
 separate loop from the scan: no report is produced, no alert can be sent, and no
 sub-agents are spawned — you ask, the model investigates, you read the answer.
 
-Two tools exist **only** in this mode and are absent from the scan and sub-agent toolsets:
+Three file tools exist **only** in this mode and are absent from the scan and sub-agent
+toolsets:
 
 - `read_file_minion(path, offset, limit)` — a page of a text file from the minion, with
   absolute line numbers (300 lines per call by default, 2000 at most). Binary files are
   refused rather than dumped.
 - `grep_file_minion(pattern, path, max_matches)` — `grep -E` over **one regular file** on
   the minion (never a directory), capped at 100 matches by default.
+- `stat_file_minion(path)` — `stat` metadata (owner, mode, modify/change/birth times)
+  and the SHA-256 of one regular file, for timelines and comparing against known-good
+  copies.
 
-Every call to either tool is gated, and so is every call to `get_os_info`, `get_users` or
-`get_cron_jobs` whose file is not in `salt.preapproved_file_reads`. One approval covers
-exactly one file:
+So are the [lookups](#lookups) (`dns_lookup`, `reverse_dns`, `whois_lookup`), which run
+on the master.
+
+Every call to any of these tools is gated, and so is every call to `get_os_info`,
+`get_users` or `get_cron_jobs` whose file is not in `salt.preapproved_file_reads`. One
+approval of a file tool covers exactly one file:
 
 - The path is resolved on the minion (`realpath`) **before** you are asked. The prompt
   names the real file, plus the path the model asked for if that was a symlink, and the
@@ -211,6 +223,21 @@ exactly one file:
 All other inspection tools run without asking. Their output is wrapped in the usual
 untrusted-data markers with a per-session nonce before it reaches the model. Minion
 output is always drawn as literal text, never interpreted as markup.
+
+Three of those inspection tools are aimed at incident response and are also available
+to scans and sub-agents:
+
+- `get_network_connections` — established TCP connections and connected UDP sockets
+  (`ss -tunpe state established`) with the same host/container SCOPE column as
+  `get_listening_ports`, for spotting command-and-control and exfiltration traffic.
+- `get_process_details(pid)` — from `/proc`: executable path (a `(deleted)` suffix means
+  the binary was removed after starting), its SHA-256, command line, working and root
+  directory, cgroup, parent chain, open file descriptors and sockets. The process
+  environment is never read.
+- `verify_packages(path)` — with a path, the package owning that file (merged-`/usr`
+  aware) and a `dpkg --verify` / `rpm -V` of that package; an unowned file is reported
+  as `NOT OWNED`. Without a path, verifies every installed package; this takes minutes,
+  so it gets a 4-minute limit and may return partial results.
 
 ```
 › is root login enabled over ssh?
@@ -248,6 +275,49 @@ exactly as in a scan.
 The minion is fixed when the session starts and is checked against `salt-key -L`
 (`--skip-key-check` bypasses that). Since the TUI owns the terminal, logs are discarded
 unless you pass `--log-file`.
+
+#### Lookups
+
+For following up on addresses and domains found on a minion, the chat can run three
+lookups. They run **on the Salt master**, never on the minion: a compromised host could
+fake its own resolver, and minions often lack the tools.
+
+- `dns_lookup(name, record_type)` — A, AAAA, CNAME, MX, NS, TXT, SOA, PTR, SRV or CAA,
+  via [dnspython](https://www.dnspython.org/). Search domains are never appended.
+- `reverse_dns(ip)` — the PTR names of an address, each checked for resolving back to
+  it. A name that is not forward-confirmed was chosen by whoever runs the reverse zone
+  and proves nothing.
+- `whois_lookup(target)` — registration data for a public IP (range, organisation,
+  country, abuse contact), an AS number (`AS3320`) or a domain (registrar, creation and
+  expiry dates, nameservers). Uses [RDAP](https://about.rdap.org/) over HTTPS; the
+  responsible registry is picked from IANA's bootstrap files, which are downloaded whole
+  and cached for a day. A subdomain that is not registered itself is retried as its
+  parent (`cdn.evil.example` → `evil.example`). Private and reserved addresses are
+  refused, and registries without an RDAP service (some ccTLDs) are reported as such.
+
+**Lookups leak.** The resolver, the authoritative nameservers of the queried zone and the
+RDAP registry all learn which indicator you are investigating, and an attacker who runs
+the domain or the reverse zone of their IP sees the query arrive. Every lookup is
+therefore approved per call, and the prompt names the server that will be contacted:
+
+```
+whois_lookup
+  runs_on = "salt master"
+  query = "RDAP ip 198.51.100.23"
+  contacts = "rdap.db.ripe.net over HTTPS; redirects are followed only over HTTPS to other RDAP servers listed by IANA"
+```
+
+Nothing is sent before you approve. If the IANA bootstrap file is not cached yet, the
+prompt says so (`data.iana.org ... then the RDAP server it lists for the target`) and the
+download happens after approval. Otherwise the named registry is pinned: the lookup goes
+there even if the cache expires while the prompt is open. Every redirect is checked
+before it is followed; a redirect to plain HTTP or to a host outside IANA's list of RDAP
+servers is refused without contacting it.
+
+Set `lookups.nameservers` to send DNS queries through an internal resolver instead of the
+master's `/etc/resolv.conf`. Lookup results (PTR names, TXT records, registration
+contacts) are attacker-controllable text and are wrapped as untrusted data like any
+minion output.
 
 ### Conversation history
 
@@ -371,7 +441,8 @@ salt-security-agent/
     └── tools/
         ├── registry.py                # Tool schemas + inspection-tool dispatch
         ├── minion_tools.py            # ls_minion, get_processes, get_cron_jobs, ...
-        │                              # plus chat-only read_file_minion / grep_file_minion
+        │                              # plus chat-only read/grep/stat_file_minion
+        ├── lookup_tools.py            # chat-only DNS / RDAP lookups (run on the master)
         ├── repo_tools.py              # list_repo_files, read_repo_file, grep_repo
         ├── report_tool.py             # create_report (Markdown rendering)
         └── alert_tool.py              # send_alert (log + optional SMTP)

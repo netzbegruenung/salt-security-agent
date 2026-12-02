@@ -40,6 +40,13 @@ repo_path = "/srv/salt"
 #   "root-crontab"     -> get_cron_jobs (output of `crontab -l` as root)
 # preapproved_file_reads = ["/etc/os-release", "/etc/passwd", "root-crontab"]
 
+# Optional. DNS and whois (RDAP) lookups the interactive chat runs from the Salt
+# master. Every lookup is approved by the operator per call; the resolver, the
+# queried zone's nameservers and the RDAP registry learn what is looked up.
+# [lookups]
+# nameservers = ["10.0.0.53"]  # default: the master's system resolver
+# timeout_seconds = 10
+
 [celery]
 broker_url = "redis://localhost:6379/0"
 result_backend = "redis://localhost:6379/0"
