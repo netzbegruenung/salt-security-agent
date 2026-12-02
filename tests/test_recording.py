@@ -142,10 +142,11 @@ class Observer:
 
 
 def fake_stream(*messages: dict[str, Any]):
+    """Replies in order, then answers every check-in with DONE."""
     queue = list(messages)
 
     def stream(client, url, headers, payload, label, on_text):
-        message = queue.pop(0)
+        message = queue.pop(0) if queue else {"role": "assistant", "content": "DONE"}
         if message.get("content"):
             on_text(message["content"])
         return message, "tool_calls" if message.get("tool_calls") else "stop"

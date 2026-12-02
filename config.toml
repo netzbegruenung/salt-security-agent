@@ -47,6 +47,14 @@ repo_path = "/srv/salt"
 # nameservers = ["10.0.0.53"]  # default: the master's system resolver
 # timeout_seconds = 10
 
+# Optional. Interactive chat (`salt-security-agent chat`). Defaults shown.
+# [chat]
+# max_tool_rounds = 30    # tool-calling rounds per operator message
+# auto_continue = true    # when the model stops without a tool call, ask it whether
+#                         # it is done and let it keep working (one extra LLM call
+#                         # per answer)
+# max_auto_continues = 3  # auto-continuations per operator message
+
 [celery]
 broker_url = "redis://localhost:6379/0"
 result_backend = "redis://localhost:6379/0"

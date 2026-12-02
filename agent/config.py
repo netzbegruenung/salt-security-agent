@@ -62,6 +62,21 @@ class SubagentConfig:
     max_iterations: int = 25
 
 
+@dataclass
+class ChatConfig:
+    """Limits of one operator message in the interactive chat.
+
+    With `auto_continue`, a reply without tool calls is not taken as the end of the
+    turn right away: the model is asked whether it is done and may keep working, up to
+    `max_auto_continues` times per operator message. Costs one extra LLM round trip
+    per answer.
+    """
+
+    max_tool_rounds: int = 30
+    auto_continue: bool = True
+    max_auto_continues: int = 3
+
+
 # Fixed file reads that some inspection tools perform on a minion. None of them
 # happens unless the operator consents: either up front, by listing the entry in
 # `salt.preapproved_file_reads`, or per call in the interactive chat.
@@ -126,6 +141,7 @@ class Config:
     smtp: SmtpConfig | None = None
     history: HistoryConfig = field(default_factory=HistoryConfig)
     lookups: LookupConfig = field(default_factory=LookupConfig)
+    chat: ChatConfig = field(default_factory=ChatConfig)
 
 
 def load_config(path: str | Path | None = None) -> Config:
@@ -220,6 +236,21 @@ def load_config(path: str | Path | None = None) -> Config:
         raise ValueError(f"lookups.timeout_seconds must be positive, got {lookup_timeout!r}")
     lookup_cfg = LookupConfig(nameservers=tuple(nameservers), timeout_seconds=lookup_timeout)
 
+    chat = raw.get("chat", {})
+    chat_cfg = ChatConfig(
+        max_tool_rounds=int(chat.get("max_tool_rounds", 30)),
+        auto_continue=bool(chat.get("auto_continue", True)),
+        max_auto_continues=int(chat.get("max_auto_continues", 3)),
+    )
+    if chat_cfg.max_tool_rounds < 1:
+        raise ValueError(
+            f"chat.max_tool_rounds must be at least 1, got {chat_cfg.max_tool_rounds!r}"
+        )
+    if chat_cfg.max_auto_continues < 0:
+        raise ValueError(
+            f"chat.max_auto_continues must be non-negative, got {chat_cfg.max_auto_continues!r}"
+        )
+
     report_directory = s.get("report_directory")
     return Config(
         scanning=ScanningConfig(
@@ -250,4 +281,5 @@ def load_config(path: str | Path | None = None) -> Config:
         smtp=smtp_cfg,
         history=history_cfg,
         lookups=lookup_cfg,
+        chat=chat_cfg,
     )
