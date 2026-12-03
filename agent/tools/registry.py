@@ -18,6 +18,7 @@ from agent.tools.minion_tools import (
     MAX_CONNECTION_ROWS,
     MAX_GREP_MATCHES,
     MAX_READ_LINES,
+    READ_PAGE_CHARS,
     file_minion,
     get_containers,
     get_cron_jobs,
@@ -101,14 +102,31 @@ INVESTIGATION_TOOLS = [
         "type": "function",
         "function": {
             "name": "read_repo_file",
-            "description": "Read the contents of a file from the Salt repository on the master.",
+            "description": (
+                "Read a page of a file from the Salt repository on the master, with absolute "
+                f"line numbers. Returns at most {MAX_READ_LINES} lines and {READ_PAGE_CHARS} "
+                f"characters per call ({DEFAULT_READ_LINES} lines by default) starting at "
+                "`offset`; page through long files by repeating the call with a higher "
+                "`offset`. Prefer `grep_repo` to find the relevant lines first."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "rel_path": {
                         "type": "string",
                         "description": "Relative path to the file inside the Salt repo.",
-                    }
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "1-based line number to start reading at. Defaults to 1.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": (
+                            f"Number of lines to read, capped at {MAX_READ_LINES}. "
+                            f"Defaults to {DEFAULT_READ_LINES}."
+                        ),
+                    },
                 },
                 "required": ["rel_path"],
             },
@@ -326,8 +344,8 @@ def _file_tools(gated: bool) -> list[dict[str, Any]]:
                 "name": "read_file_minion",
                 "description": (
                     "Read a page of a text file on the Salt minion, with absolute line numbers. "
-                    f"Returns at most {MAX_READ_LINES} lines per call ({DEFAULT_READ_LINES} by "
-                    "default) starting at `offset`; page through long files by repeating the call "
+                    f"Returns at most {MAX_READ_LINES} lines and {READ_PAGE_CHARS} characters "
+                    f"per call ({DEFAULT_READ_LINES} lines by default) starting at `offset`; page through long files by repeating the call "
                     "with a higher `offset`. Binary files are refused — use `file_minion` on those. "
                     + read_note
                 ),
@@ -790,7 +808,12 @@ def call_investigation_tool(
     if name == "list_repo_files":
         return list_repo_files(salt_cfg.repo_path, arguments.get("rel_path", ""))
     if name == "read_repo_file":
-        return read_repo_file(salt_cfg.repo_path, arguments["rel_path"])
+        return read_repo_file(
+            salt_cfg.repo_path,
+            arguments["rel_path"],
+            offset=arguments.get("offset", 1),
+            limit=arguments.get("limit"),
+        )
     if name == "grep_repo":
         pattern = arguments["pattern"]
         rel_path = arguments.get("rel_path", "")

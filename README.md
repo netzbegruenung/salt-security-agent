@@ -22,7 +22,7 @@ Celery Beat ──► dispatch_scans (task)
                             │
                             ├─ ls_minion(path)       → salt <minion> cmd.run 'ls -la <path>'
                             ├─ list_repo_files(path) → os.scandir(repo_path / path)
-                            ├─ read_repo_file(path)  → open(repo_path / path)
+                            ├─ read_repo_file(path, offset, limit) → a page of repo_path / path
                             ├─ read/grep/stat_file_minion(path) (optional; salt.scan_file_reads)
                             └─ spawn_subagent(task)  → run_subagent (optional; own tool loop,
                                                        same read-only tools, returns a summary)
@@ -212,7 +212,8 @@ Three file tools exist **only** in this mode and are absent from the scan and su
 toolsets:
 
 - `read_file_minion(path, offset, limit)` — a page of a text file from the minion, with
-  absolute line numbers (300 lines per call by default, 2000 at most). Binary files are
+  absolute line numbers (300 lines per call by default, 2000 at most, and never more than
+  30,000 characters; a clipped page says which `offset` to continue at). Binary files are
   refused rather than dumped.
 - `grep_file_minion(pattern, path, max_matches)` — `grep -E` over **one regular file** on
   the minion (never a directory), capped at 100 matches by default.

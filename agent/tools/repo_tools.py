@@ -4,6 +4,8 @@ import os
 import subprocess
 from pathlib import Path
 
+from agent.tools.minion_tools import MAX_READ_LINE_CHARS, clip_page, read_page_range
+
 
 def _safe_resolve(repo_path: Path, rel_path: str) -> Path:
     """Resolve rel_path under repo_path and raise if it escapes the root.
@@ -34,12 +36,30 @@ def list_repo_files(repo_path: Path, rel_path: str = "") -> str:
     return result.stdout
 
 
-def read_repo_file(repo_path: Path, rel_path: str) -> str:
-    """Read a file from the Salt repo by relative path."""
+def read_repo_file(
+    repo_path: Path,
+    rel_path: str,
+    offset: int = 1,
+    limit: int | None = None,
+) -> str:
+    """Read a page of a file from the Salt repo, prefixed with absolute line numbers.
+
+    Paged like `read_file_minion`: at most MAX_READ_LINES lines and READ_PAGE_CHARS
+    characters per call, starting at `offset` (1-based).
+    """
     target = _safe_resolve(repo_path, rel_path)
     if not target.is_file():
         raise ValueError(f"{rel_path!r} is not a file in the Salt repo")
-    return target.read_text(encoding="utf-8", errors="replace")
+    start, end = read_page_range(offset, limit)
+    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    header = f"--- {rel_path} (lines {start}-{min(end, len(lines))} of {len(lines)}) ---"
+    if start > len(lines):
+        return f"{header}\n(offset {start} is past the end of the file)"
+    body = [
+        f"{number:6d}| {line[:MAX_READ_LINE_CHARS]}"
+        for number, line in enumerate(lines[start - 1:end], start=start)
+    ]
+    return clip_page("\n".join([header, *body]))
 
 
 def grep_repo(

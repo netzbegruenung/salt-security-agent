@@ -16,9 +16,13 @@ _SALT_KWARG_LEADER = re.compile(r"^[^\d\W][\w.-]*=")
 SALT_CLI_TIMEOUT = 45
 SUBPROCESS_TIMEOUT = 90
 
-# Paging limits for `read_file_minion`, which is chat-only and operator-approved.
+# Paging limits for `read_file_minion` and `read_repo_file`. A page stops at
+# whichever comes first, the line limit or READ_PAGE_CHARS, so one long-lined file
+# cannot flood the model's context.
 DEFAULT_READ_LINES = 300
 MAX_READ_LINES = 2000
+MAX_READ_LINE_CHARS = 1000
+READ_PAGE_CHARS = 30_000
 MAX_READ_CHARS = 200_000
 
 # Limits for `get_processes`, whose output opens every scan prompt.
@@ -147,22 +151,8 @@ def _truncate(output: str, limit: int, what: str) -> str:
     return f"{output[:limit]}\n... [{what} truncated at {limit} characters]"
 
 
-def read_file_minion(
-    minion: str,
-    path: str,
-    offset: int = 1,
-    limit: int | None = None,
-) -> str:
-    """Read a page of a text file on the minion, prefixed with absolute line numbers.
-
-    This is the one tool that can pull arbitrary file contents off a minion: in the
-    chat every call is operator-approved, and unattended scans get it only with
-    `salt.scan_file_reads`.
-    Reads at most MAX_READ_LINES lines starting at `offset` (1-based); binary files
-    are refused rather than dumped. `path` must be canonical (see
-    `resolve_path_minion`): symlinks are refused, not followed.
-    """
-    validate_path(path)
+def read_page_range(offset: object, limit: object) -> tuple[int, int]:
+    """Turn model-supplied `offset`/`limit` into the 1-based (first, last) lines to read."""
     if offset is None:
         start = 1
     else:
@@ -178,7 +168,49 @@ def read_file_minion(
         except (TypeError, ValueError):
             raise ValueError(f"limit must be an integer, got {limit!r}")
         count = max(1, min(count, MAX_READ_LINES))
-    end = start + count - 1
+    return start, start + count - 1
+
+
+_PAGE_LINE_RE = re.compile(r"^(?:[A-Za-z0-9._-]+: )?\s*(\d+)\| ", re.MULTILINE)
+
+
+def clip_page(page: str, budget: int = READ_PAGE_CHARS) -> str:
+    """Cut a numbered page at the last whole line within `budget` characters.
+
+    The note appended to a clipped page names the offset to continue at, so the
+    model can keep paging instead of re-reading the same oversized page.
+    """
+    if len(page) <= budget:
+        return page
+    cut = page.rfind("\n", 0, budget)
+    kept = page[:cut] if cut > 0 else page[:budget]
+    numbers = _PAGE_LINE_RE.findall(kept)
+    if not numbers:
+        return f"{kept}\n... [page truncated at {budget} characters]"
+    last = int(numbers[-1])
+    return (
+        f"{kept}\n... [page truncated at {budget} characters after line {last}; "
+        f"continue with offset={last + 1}, or use a grep tool to find the relevant lines]"
+    )
+
+
+def read_file_minion(
+    minion: str,
+    path: str,
+    offset: int = 1,
+    limit: int | None = None,
+) -> str:
+    """Read a page of a text file on the minion, prefixed with absolute line numbers.
+
+    This is the one tool that can pull arbitrary file contents off a minion: in the
+    chat every call is operator-approved, and unattended scans get it only with
+    `salt.scan_file_reads`.
+    Reads at most MAX_READ_LINES lines and READ_PAGE_CHARS characters starting at
+    `offset` (1-based); binary files are refused rather than dumped. `path` must be
+    canonical (see `resolve_path_minion`): symlinks are refused, not followed.
+    """
+    validate_path(path)
+    start, end = read_page_range(offset, limit)
 
     script = (
         f"p={shlex.quote(path)}; "
@@ -190,12 +222,13 @@ def read_file_minion(
         'total=$(awk "END{print NR}" "$p"); '
         f'echo "--- $p (lines {start}-{end} of $total) ---"; '
         f"awk -v s={start} -v e={end} "
-        "'NR>=s&&NR<=e{printf \"%6d| %s\\n\", NR, substr($0,1,1000)} NR>e{exit}' \"$p\""
+        "'NR>=s&&NR<=e{printf \"%6d| %s\\n\", NR, substr($0,1,"
+        f"{MAX_READ_LINE_CHARS})}} NR>e{{exit}}' \"$p\""
     )
     output = salt_run(minion, script)
     if not output:
         return f"(no output; {path} may be empty or unreadable)"
-    return _truncate(output, MAX_READ_CHARS, "file read")
+    return clip_page(output)
 
 
 def grep_file_minion(
