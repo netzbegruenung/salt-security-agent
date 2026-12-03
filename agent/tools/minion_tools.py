@@ -155,8 +155,9 @@ def read_file_minion(
 ) -> str:
     """Read a page of a text file on the minion, prefixed with absolute line numbers.
 
-    Chat-only and operator-approved: this is the one tool that can pull arbitrary
-    file contents off a minion, so it never appears in the unattended scan toolset.
+    This is the one tool that can pull arbitrary file contents off a minion: in the
+    chat every call is operator-approved, and unattended scans get it only with
+    `salt.scan_file_reads`.
     Reads at most MAX_READ_LINES lines starting at `offset` (1-based); binary files
     are refused rather than dumped. `path` must be canonical (see
     `resolve_path_minion`): symlinks are refused, not followed.
@@ -205,8 +206,8 @@ def grep_file_minion(
 ) -> str:
     """Grep one regular file on the minion for an extended regular expression.
 
-    Chat-only and operator-approved, like `read_file_minion`. Deliberately not
-    recursive: one approval covers exactly one file. `path` must be canonical
+    Gated like `read_file_minion`. Deliberately not recursive: one approval covers
+    exactly one file. `path` must be canonical
     (see `resolve_path_minion`). Binary files are skipped, long lines are cut, and
     the match count is capped so a broad pattern cannot flood the context.
     """
@@ -519,7 +520,7 @@ def verify_packages(minion: str, path: object = None) -> str:
 def stat_file_minion(minion: str, path: str) -> str:
     """Return `stat` metadata and the SHA-256 of one regular file on the minion.
 
-    Chat-only and operator-approved: hashing reads the whole file. `path` must be
+    Gated like `read_file_minion`: hashing reads the whole file. `path` must be
     canonical (see `resolve_path_minion`).
     """
     validate_path(path)

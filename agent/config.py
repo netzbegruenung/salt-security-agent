@@ -87,6 +87,9 @@ KNOWN_FILE_READS = frozenset({"/etc/os-release", "/etc/passwd", "root-crontab"})
 class SaltConfig:
     repo_path: Path
     preapproved_file_reads: frozenset[str] = frozenset()
+    # Lets unattended scans and sub-agents read, grep and stat any file on a minion
+    # without asking. The interactive chat still asks the operator per call.
+    scan_file_reads: bool = False
 
 
 @dataclass
@@ -207,6 +210,11 @@ def load_config(path: str | Path | None = None) -> Config:
             f"salt.preapproved_file_reads contains unknown entries {unknown}; "
             f"allowed values are {sorted(KNOWN_FILE_READS)}"
         )
+    scan_file_reads = salt.get("scan_file_reads", False)
+    if not isinstance(scan_file_reads, bool):
+        raise ValueError(
+            f"salt.scan_file_reads must be true or false, got {scan_file_reads!r}"
+        )
 
     hist = raw.get("history", {})
     retention_days = hist.get("retention_days")
@@ -272,6 +280,7 @@ def load_config(path: str | Path | None = None) -> Config:
         salt=SaltConfig(
             repo_path=Path(salt["repo_path"]),
             preapproved_file_reads=frozenset(preapproved),
+            scan_file_reads=scan_file_reads,
         ),
         celery=CeleryConfig(
             broker_url=c["broker_url"],

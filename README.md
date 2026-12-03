@@ -23,6 +23,7 @@ Celery Beat ──► dispatch_scans (task)
                             ├─ ls_minion(path)       → salt <minion> cmd.run 'ls -la <path>'
                             ├─ list_repo_files(path) → os.scandir(repo_path / path)
                             ├─ read_repo_file(path)  → open(repo_path / path)
+                            ├─ read/grep/stat_file_minion(path) (optional; salt.scan_file_reads)
                             └─ spawn_subagent(task)  → run_subagent (optional; own tool loop,
                                                        same read-only tools, returns a summary)
 ```
@@ -79,6 +80,8 @@ max_iterations = 25    # tool-calling rounds per sub-agent
 repo_path = "/srv/salt"   # Absolute path to the Salt state repository on the master
 # Optional; see "File-read consent". Default: no minion file is read without asking.
 # preapproved_file_reads = ["/etc/os-release", "/etc/passwd", "root-crontab"]
+# Optional; lets scans and sub-agents read any minion file without asking. Default: false.
+# scan_file_reads = false
 
 [celery]
 broker_url = "redis://localhost:6379/0"
@@ -115,12 +118,13 @@ max_auto_continues = 3   # auto-continuations per operator message
 
 ### File-read consent
 
-No model reads the content of a file on a minion unless the operator consented to that
-specific file.
+No model reads the content of a file on a minion unless the operator consented, either
+to that specific file or, with `salt.scan_file_reads`, to unattended file reads as a
+whole.
 
-- **Unattended scans and sub-agents** cannot ask anyone, so they have no tool that takes a
-  file to read. Three inspection tools read one fixed file each; they do so only if that
-  file is listed in `salt.preapproved_file_reads`:
+- **Unattended scans and sub-agents** cannot ask anyone, so by default they have no tool
+  that takes a file to read. Three inspection tools read one fixed file each; they do so
+  only if that file is listed in `salt.preapproved_file_reads`:
 
   | Entry | Tool | Without the entry |
   | --- | --- | --- |
@@ -128,10 +132,18 @@ specific file.
   | `"/etc/passwd"` | `get_users` | tool is not offered |
   | `"root-crontab"` | `get_cron_jobs` | lists the cron directories, omits `crontab -l` |
 
+- **`salt.scan_file_reads = true`** also gives unattended scans and sub-agents the chat's
+  file tools: `read_file_minion`, `grep_file_minion` and `stat_file_minion`. They run
+  without asking, on any file the Salt minion process can read, and the model decides
+  which files to read. The content goes to the LLM endpoint and into the conversation
+  history. Symlinks are resolved first, and each read is logged at INFO level with the
+  minion and the resolved path. The setting does not imply `preapproved_file_reads`, and
+  it does not change the chat.
+
 - **The interactive chat** asks the operator before every call that reads file content;
   see [Interactive chat](#interactive-chat).
 
-Paths passed to `ls_minion` and `file_minion` must be absolute, printable and free of
+Paths passed to `ls_minion`, `file_minion` and the file tools must be absolute, printable and free of
 `..`, and are passed after `--`, so they cannot be turned into command-line options.
 Process lists (`ps aux`) and Salt grains are not files and are sent without asking; they
 can still contain secrets such as passwords in command-line arguments.

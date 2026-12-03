@@ -39,6 +39,12 @@ repo_path = "/srv/salt"
 #   "/etc/passwd"      -> get_users (name, uid, gid, home, shell)
 #   "root-crontab"     -> get_cron_jobs (output of `crontab -l` as root)
 # preapproved_file_reads = ["/etc/os-release", "/etc/passwd", "root-crontab"]
+# Optional. Lets unattended scans and sub-agents read, grep and hash ANY file the
+# salt minion can read (read_file_minion, grep_file_minion, stat_file_minion),
+# without asking. The model picks the files; their content is sent to the LLM
+# endpoint and stored in the history database. The chat still asks per call.
+# Default: false.
+# scan_file_reads = false
 
 # Optional. DNS and whois (RDAP) lookups the interactive chat runs from the Salt
 # master. Every lookup is approved by the operator per call; the resolver, the
