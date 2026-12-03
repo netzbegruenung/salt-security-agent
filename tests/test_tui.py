@@ -12,7 +12,7 @@ from agent.history import KIND_CHAT, KIND_SCAN, Recorder
 from agent.llm_client import wrap_untrusted
 from agent.tui.app import ChatApp, ChatScreen
 from agent.tui.input import ChatInput
-from agent.tui.screens import ApprovalScreen, HistoryScreen, ViewerScreen
+from agent.tui.screens import ApprovalScreen, ConfirmDeleteScreen, HistoryScreen, ViewerScreen
 from agent.tui.widgets import ApprovalRecord, SubagentLink, ToolCall, Transcript, UserMessage
 
 GRACE = 0.3
@@ -310,3 +310,89 @@ async def test_history_search_and_viewer(store, llm_cfg, salt_cfg) -> None:
         assert app.chat_screen.session.nonce == "cd34"
         assert len(app.chat_screen.query(UserMessage)) == 1
     assert store.get_conversation(chat_id).status == "closed"
+
+
+async def test_history_delete_asks_first(store, llm_cfg, salt_cfg) -> None:
+    scan_id, child_id, chat_id = _seed(store)
+    app = ChatApp(store, llm_cfg, salt_cfg)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        history = app.screen
+        assert isinstance(history, HistoryScreen)
+        assert [row.id for row in history._rows] == [chat_id, scan_id]
+        history.action_move(1)
+
+        # Anything but y keeps it.
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        dialog = app.screen
+        assert isinstance(dialog, ConfirmDeleteScreen) and dialog.conversation.id == scan_id
+        await pilot.press("y")  # inside the grace period: ignored
+        assert app.screen is dialog
+        await pilot.pause(dialog.grace + 0.1)
+        await pilot.press("n")
+        await pilot.pause()
+        assert app.screen is history
+        assert store.get_conversation(scan_id) is not None
+        assert history.query_one("#query").value == ""
+
+        await pilot.press("ctrl+d")
+        await pilot.pause(app.screen.grace + 0.1)
+        await pilot.press("y")
+        await pilot.pause()
+        assert app.screen is history
+        assert store.get_conversation(scan_id) is None
+        assert store.get_conversation(child_id) is None
+        assert [row.id for row in history._rows] == [chat_id]
+        assert history.query_one("DataTable").cursor_row == 0
+
+
+async def test_history_resumes_only_running_scans(store, llm_cfg, salt_cfg) -> None:
+    _, _, chat_id = _seed(store)
+    stuck = Recorder.start(store, KIND_SCAN, "web-09", title="scan", task_id="t1")
+    asked: list[int] = []
+
+    def resume(conversation) -> str:
+        asked.append(conversation.id)
+        if len(asked) > 1:
+            raise RuntimeError("its task is still active on celery@a")
+        return "queued"
+
+    app = ChatApp(store, llm_cfg, salt_cfg, resume_scan=resume)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        history = app.screen
+        assert [row.id for row in history._rows][:2] == [stuck.conversation_id, chat_id]
+
+        await pilot.press("ctrl+r")
+        await _wait_for(pilot, lambda: not history._resuming)
+        assert asked == [stuck.conversation_id]
+        assert any(n.message == "queued" for n in app._notifications)
+
+        await pilot.press("ctrl+r")
+        await _wait_for(pilot, lambda: not history._resuming)
+        assert any("still active" in n.message and n.severity == "error" for n in app._notifications)
+
+        history.action_move(1)  # a chat: refused without asking the workers
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert len(asked) == 2
+
+
+async def test_history_cannot_delete_the_open_chat(store, llm_cfg, salt_cfg) -> None:
+    _, _, chat_id = _seed(store)
+    app = ChatApp(store, llm_cfg, salt_cfg, history_query="db")
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("enter")
+        await _wait_for(pilot, lambda: isinstance(app.screen, ChatScreen))
+        app.open_history()
+        await pilot.pause()
+        history = app.screen
+        assert isinstance(history, HistoryScreen)
+        history.query_one("#query").value = "db"
+        await pilot.pause()
+        await pilot.press("ctrl+d")
+        await pilot.pause()
+        assert app.screen is history
+        assert store.get_conversation(chat_id) is not None

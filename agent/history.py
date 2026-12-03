@@ -219,6 +219,22 @@ class HistoryStore:
             )
             return cursor.rowcount
 
+    def claim_running(self, conversation_id: int, expected_task_id: str | None, task_id: str) -> bool:
+        """Hand a running conversation to `task_id`, unless another task took it first."""
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE conversations SET task_id = ?, updated_at = ? "
+                "WHERE id = ? AND status = ? AND task_id IS ?",
+                (task_id, time.time(), conversation_id, STATUS_RUNNING, expected_task_id),
+            )
+            return cursor.rowcount > 0
+
+    def delete_conversation(self, conversation_id: int) -> bool:
+        """Delete one conversation, its events and its sub-agents. False if it was gone."""
+        with self._lock:
+            cursor = self._conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
+            return cursor.rowcount > 0
+
     # -- reading ---------------------------------------------------------------
 
     def get_conversation(self, conversation_id: int) -> Conversation | None:

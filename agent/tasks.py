@@ -4,12 +4,15 @@ import logging
 from datetime import date
 
 from agent.celery_app import app, cfg
-from agent.history import KIND_SCAN, STATUS_FAILED, Recorder, open_store
-from agent.llm_agent import run_agent
+from agent.history import KIND_SCAN, STATUS_FAILED, STATUS_RUNNING, Conversation, Recorder, open_store
+from agent.llm_agent import resume_agent, run_agent
 from agent.scheduler import IN_PROGRESS_TTL, mark_scanned, pick_next_minion, refresh_in_progress
 from agent.tools.minion_tools import get_processes
 
 logger = logging.getLogger(__name__)
+
+# How long to wait for workers to say whether they are still running a scan.
+INSPECT_TIMEOUT_SECONDS = 2.0
 
 
 @app.task(name="agent.tasks.dispatch_scans")
@@ -24,6 +27,18 @@ def dispatch_scans() -> None:
         return
     logger.info("Dispatching scan for minion: %s", minion)
     scan_minion.apply_async(args=[minion], expires=IN_PROGRESS_TTL)
+
+
+def _deliver(minion: str, report: str) -> None:
+    mark_scanned(cfg.celery.broker_url, minion)
+    logger.info("Scan complete for minion %s.", minion)
+    if cfg.scanning.report_directory is not None:
+        report_path = cfg.scanning.report_directory / date.today().isoformat() / f"{minion}.md"
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text(report, encoding="utf-8")
+        logger.info("Wrote report for minion %s to %s.", minion, report_path)
+    else:
+        print(f"\n--- Report: {minion} ---\n\n{report}\n", flush=True)
 
 
 @app.task(name="agent.tasks.scan_minion", bind=True, max_retries=2)
@@ -50,17 +65,60 @@ def scan_minion(self, minion: str) -> str:
             subagent_cfg=cfg.subagents,
             recorder=recorder,
         )
-        mark_scanned(cfg.celery.broker_url, minion)
-        logger.info("Scan complete for minion %s.", minion)
-        if cfg.scanning.report_directory is not None:
-            report_path = cfg.scanning.report_directory / date.today().isoformat() / f"{minion}.md"
-            report_path.parent.mkdir(parents=True, exist_ok=True)
-            report_path.write_text(report, encoding="utf-8")
-            logger.info("Wrote report for minion %s to %s.", minion, report_path)
-        else:
-            print(f"\n--- Report: {minion} ---\n\n{report}\n", flush=True)
+        _deliver(minion, report)
         return report
     except Exception as exc:
         logger.exception("Scan failed for minion %s: %s", minion, exc)
         recorder.finish(STATUS_FAILED, error=f"{type(exc).__name__}: {exc}")
         raise self.retry(exc=exc, countdown=60)
+
+
+@app.task(name="agent.tasks.resume_scan", bind=True)
+def resume_scan(self, conversation_id: int, expected_task_id: str | None) -> str:
+    """Continue a recorded scan whose worker stopped. Not retried: resume it again instead."""
+    store = open_store(cfg.history)
+    if store is None:
+        raise RuntimeError("conversation history is unavailable; cannot resume a scan")
+    conversation = store.get_conversation(conversation_id)
+    if conversation is None or not store.claim_running(conversation_id, expected_task_id, self.request.id):
+        logger.warning("Scan %s was deleted, finished or resumed elsewhere; not resuming it.", conversation_id)
+        return ""
+    minion = conversation.minion
+    logger.info("Resuming scan %s of minion %s.", conversation_id, minion)
+    refresh_in_progress(cfg.celery.broker_url, minion)
+    recorder = Recorder.attach(store, conversation_id)
+    try:
+        report = resume_agent(
+            conversation,
+            store,
+            llm_cfg=cfg.llm,
+            salt_cfg=cfg.salt,
+            smtp_cfg=cfg.smtp,
+            subagent_cfg=cfg.subagents,
+            recorder=recorder,
+        )
+    except Exception as exc:
+        logger.exception("Resumed scan %s of minion %s failed: %s", conversation_id, minion, exc)
+        recorder.finish(STATUS_FAILED, error=f"{type(exc).__name__}: {exc}")
+        raise
+    _deliver(minion, report)
+    return report
+
+
+class ResumeRefused(Exception):
+    """The scan must not, or cannot, be resumed now."""
+
+
+def request_resume(conversation: Conversation) -> str:
+    """Queue `resume_scan` for a scan left `running`, after making sure no worker still runs it."""
+    if conversation.kind != KIND_SCAN or conversation.status != STATUS_RUNNING:
+        raise ResumeRefused("only scans that are still marked running can be resumed")
+    task_id = conversation.task_id
+    replies = app.control.inspect(timeout=INSPECT_TIMEOUT_SECONDS).query_task(*([task_id] if task_id else []))
+    if not replies:
+        raise ResumeRefused("no worker answered; start a worker first")
+    for worker, tasks in replies.items():
+        if task_id and task_id in (tasks or {}):
+            raise ResumeRefused(f"its task is still active on {worker}")
+    result = resume_scan.apply_async(args=[conversation.id, task_id])
+    return f"resume of scan #{conversation.id} queued (task {result.id})"

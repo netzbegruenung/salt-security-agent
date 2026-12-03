@@ -4,6 +4,7 @@ import fnmatch
 import json
 import logging
 import secrets
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -12,11 +13,17 @@ import httpx
 
 from agent.config import LLMConfig, SaltConfig, SmtpConfig, SubagentConfig
 from agent.history import (
+    KIND_SCAN,
     KIND_SUBAGENT,
     STATUS_DONE,
+    STATUS_FAILED,
     STATUS_NO_REPORT,
+    STATUS_RUNNING,
     AnyRecorder,
+    Conversation,
+    HistoryStore,
     NullRecorder,
+    Recorder,
     title_from,
 )
 from agent.llm_client import (
@@ -191,14 +198,8 @@ def run_agent(
     outcome of a scan that returns."""
     subagent_cfg = subagent_cfg or SubagentConfig()
     recorder = recorder or NullRecorder()
-    threat_model_path = resolve_for_minion(llm_cfg.threat_model_path, minion)
-    task_path = resolve_for_minion(llm_cfg.task_path, minion)
-    threat_model = threat_model_path.read_text(encoding="utf-8")
-    task = task_path.read_text(encoding="utf-8")
-
-    tools = investigation_tools(salt_cfg) + list(REPORTING_TOOLS)
-    if subagent_cfg.enabled:
-        tools.append(SPAWN_SUBAGENT_TOOL)
+    threat_model = _threat_model(llm_cfg, minion)
+    task = resolve_for_minion(llm_cfg.task_path, minion).read_text(encoding="utf-8")
 
     # The process list opens the conversation and is never compacted away, so it
     # must not eat the context window on its own.
@@ -251,14 +252,167 @@ def run_agent(
         f"{wrap_untrusted(processes, nonce)}"
     )
 
-    messages: list[dict[str, Any]] = []
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_message},
+    ]
+    for message in messages:
+        recorder.message(message)
+
+    return _run_loop(
+        minion=minion,
+        messages=messages,
+        nonce=nonce,
+        threat_model=threat_model,
+        llm_cfg=llm_cfg,
+        salt_cfg=salt_cfg,
+        smtp_cfg=smtp_cfg,
+        subagent_cfg=subagent_cfg,
+        recorder=recorder,
+    )
+
+
+def _threat_model(llm_cfg: LLMConfig, minion: str) -> str:
+    return resolve_for_minion(llm_cfg.threat_model_path, minion).read_text(encoding="utf-8")
+
+
+class ScanResumeError(Exception):
+    """The scan cannot be continued."""
+
+
+INTERRUPTED_RESULT = (
+    "INTERRUPTED: the worker running this scan stopped before this call returned, and its "
+    "result is lost. The scan has been resumed; call the tool again if you still need it."
+)
+INTERRUPTED_ALERT_RESULT = (
+    "INTERRUPTED: the worker running this scan stopped while this alert was being sent. It "
+    "may or may not have gone out. Do not send it again unless it is essential."
+)
+INTERRUPTED_SUBAGENT_ERROR = "interrupted: the worker running the scan stopped"
+
+
+def resume_agent(
+    conversation: Conversation,
+    store: HistoryStore,
+    llm_cfg: LLMConfig,
+    salt_cfg: SaltConfig,
+    smtp_cfg: SmtpConfig | None = None,
+    subagent_cfg: SubagentConfig | None = None,
+    recorder: AnyRecorder | None = None,
+) -> str:
+    """Continue a scan whose worker died, from what the history recorded.
+
+    The model gets the context back as it was (from the last compaction on, with the
+    original nonce). Tool calls that never returned are answered as interrupted, sub-agents
+    that were cut off are marked failed, and the scan keeps whatever is left of its
+    iteration and sub-agent budgets.
+    """
+    if conversation.kind != KIND_SCAN:
+        raise ScanResumeError(f"conversation {conversation.id} is a {conversation.kind}, not a scan")
+    if not conversation.nonce:
+        raise ScanResumeError(f"scan {conversation.id} has no recorded nonce")
+    subagent_cfg = subagent_cfg or SubagentConfig()
+    recorder = recorder or Recorder.attach(store, conversation.id)
+    minion = conversation.minion
+
+    messages = store.load_context(conversation.id)
+    if len(messages) < 2 or messages[0].get("role") != "system":
+        raise ScanResumeError(f"scan {conversation.id} has no usable recorded context")
+
+    for child in store.children(conversation.id):
+        if child.status == STATUS_RUNNING:
+            store.update_conversation(
+                child.id, status=STATUS_FAILED, error=INTERRUPTED_SUBAGENT_ERROR, ended_at=time.time()
+            )
+    spawns_used = sum(1 for child in store.children(conversation.id) if child.kind == KIND_SUBAGENT)
+    iterations_used = sum(
+        1
+        for event in store.events(conversation.id)
+        if event.type == "message" and event.data["message"].get("role") == "assistant"
+    )
+    recorder.notice("resumed after the worker stopped")
+    logger.info(
+        "Resuming scan %d of minion %s after %d iteration(s) and %d sub-agent(s).",
+        conversation.id,
+        minion,
+        iterations_used,
+        spawns_used,
+    )
+
+    # The last step may have been cut off between a tool call and its result.
+    index = len(messages) - 1
+    while messages[index].get("role") == "tool":
+        index -= 1
+    last_calls: list[dict[str, Any]] = []
+    if messages[index].get("role") == "assistant":
+        last_calls = messages[index].get("tool_calls") or []
+    answered = {message.get("tool_call_id") for message in messages[index + 1 :]}
+    pending = [call for call in last_calls if call.get("id") not in answered]
+
+    # A create_report call in that step means the scan had finished in all but name.
+    for tool_call in last_calls:
+        if tool_call["function"]["name"] != "create_report":
+            continue
+        try:
+            arguments = json.loads(tool_call["function"].get("arguments") or "{}")
+        except json.JSONDecodeError:
+            continue
+        report = create_report(
+            minion=minion,
+            summary=arguments.get("summary", ""),
+            overall_risk=arguments.get("overall_risk", ""),
+            findings=arguments.get("findings"),
+        )
+        recorder.finish(STATUS_DONE, result=report, risk=str(arguments.get("overall_risk") or "") or None)
+        return report
+
+    for tool_call in pending:
+        name = tool_call["function"]["name"]
+        content = INTERRUPTED_ALERT_RESULT if name == "send_alert" else INTERRUPTED_RESULT
+        message = {"role": "tool", "tool_call_id": tool_call["id"], "content": content}
+        messages.append(message)
+        recorder.message(message, tool=name, failed=True)
+
+    # A reply without tool calls ended the investigation; only the report is missing.
+    finished = messages[-1].get("role") == "assistant" and not messages[-1].get("tool_calls")
+
+    return _run_loop(
+        minion=minion,
+        messages=messages,
+        nonce=conversation.nonce,
+        threat_model=_threat_model(llm_cfg, minion),
+        llm_cfg=llm_cfg,
+        salt_cfg=salt_cfg,
+        smtp_cfg=smtp_cfg,
+        subagent_cfg=subagent_cfg,
+        recorder=recorder,
+        spawns_used=spawns_used,
+        iterations_used=MAX_ITERATIONS if finished else iterations_used,
+    )
+
+
+def _run_loop(
+    *,
+    minion: str,
+    messages: list[dict[str, Any]],
+    nonce: str,
+    threat_model: str,
+    llm_cfg: LLMConfig,
+    salt_cfg: SaltConfig,
+    smtp_cfg: SmtpConfig | None,
+    subagent_cfg: SubagentConfig,
+    recorder: AnyRecorder,
+    spawns_used: int = 0,
+    iterations_used: int = 0,
+) -> str:
+    """Drive the conversation until `create_report`, forcing the call if need be."""
+    tools = investigation_tools(salt_cfg) + list(REPORTING_TOOLS)
+    if subagent_cfg.enabled and spawns_used < subagent_cfg.max_spawns:
+        tools.append(SPAWN_SUBAGENT_TOOL)
 
     def add(message: dict[str, Any], **meta: Any) -> None:
         messages.append(message)
         recorder.message(message, **meta)
-
-    add({"role": "system", "content": system_prompt})
-    add({"role": "user", "content": user_message})
 
     headers = {
         "Authorization": f"Bearer {llm_cfg.access_token}",
@@ -267,14 +421,12 @@ def run_agent(
 
     report: str | None = None
     risk: str | None = None
-    spawns_used = 0
     char_budget = llm_cfg.context_char_budget
     compaction_soft_limit = int(char_budget * COMPACTION_THRESHOLD)
     last_compacted_msg_count: int | None = None
 
     with httpx.Client(timeout=llm_cfg.request_timeout_seconds) as client:
-        iterations_used = 0
-        for iteration in range(MAX_ITERATIONS):
+        for iteration in range(iterations_used, MAX_ITERATIONS):
             iterations_used = iteration + 1
             context_chars = request_chars(messages, tools)
             if (

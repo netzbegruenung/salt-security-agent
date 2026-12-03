@@ -390,8 +390,34 @@ minion ID and understands time filters (`today`, `yesterday`, `30m`, `24h`, `7d`
   too.
 
 The list refreshes itself every few seconds, so new scans and status changes show up
-while it is open. A worker that was killed mid-scan leaves its scan `running`; such a
-scan is followed but never ends.
+while it is open.
+
+A worker that was killed or restarted mid-scan leaves its scan `running` forever. Select
+it and press `ctrl+r` to resume it. The list first asks the workers whether the scan's
+task is still running and refuses if one says yes, or if no worker answers within two
+seconds; the machine running the list therefore needs access to the broker, just like
+`salt-security-agent scan`. Otherwise a `resume_scan` task is queued, and the worker
+that picks it up continues the same record:
+
+- the model gets the scan's context back exactly as recorded (from the last compaction
+  on, with the original nonce); the system prompt and process list are not refreshed;
+- tool calls that never returned are answered as interrupted, and the model may call
+  them again. An interrupted `send_alert` is reported as possibly sent, to avoid a
+  duplicate mail;
+- sub-agents that were cut off are marked `failed`. The scan keeps whatever is left of
+  its iteration and sub-agent budgets;
+- if the model had already called `create_report`, the report is rebuilt from that call
+  without asking the model again.
+
+The report is delivered as for any scan. Two resume requests for the same scan cannot
+both run: the first worker to pick one up takes the scan over, and the other does
+nothing. A resumed scan that fails is marked `failed` and is not retried.
+
+`ctrl+d` deletes the selected conversation after a confirmation (`y` deletes, any other
+key keeps it). The transcript and all of its sub-agents are removed from the database for
+good. A scan that is still `running` or a chat that is still `open` can be deleted too,
+for example one a killed worker left behind; if it is in fact still in use, its later
+steps are not recorded. The chat you opened the list from cannot be deleted.
 
 The database contains whatever the agent read from your minions — process lists, file
 contents you approved in chats, sub-agent findings — so treat it as sensitive. It is

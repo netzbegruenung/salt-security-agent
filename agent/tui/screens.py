@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 
 from rich.text import Text
 from textual import events, on
@@ -20,6 +20,7 @@ from agent.history import (
     KIND_CHAT,
     KIND_SCAN,
     KIND_SUBAGENT,
+    STATUS_OPEN,
     STATUS_RUNNING,
     Conversation,
     HistoryStore,
@@ -105,6 +106,66 @@ class ApprovalScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+class ConfirmDeleteScreen(ModalScreen[bool]):
+    """Ask before deleting a conversation. Only `y` confirms; any other key cancels."""
+
+    DEFAULT_CSS = """
+    ConfirmDeleteScreen { align: center middle; }
+    ConfirmDeleteScreen #dialog {
+        width: 90%; max-width: 100; height: auto;
+        border: thick $error; background: $surface; padding: 1 2;
+    }
+    ConfirmDeleteScreen #what { margin: 1 0; color: $text; text-style: bold; }
+    ConfirmDeleteScreen #warning { color: $warning; }
+    ConfirmDeleteScreen #question { color: $error; text-style: bold; }
+    ConfirmDeleteScreen #question.waiting { color: $text-muted; }
+    """
+
+    def __init__(self, conversation: Conversation, grace: float = APPROVAL_GRACE_SECONDS) -> None:
+        super().__init__()
+        self.conversation = conversation
+        self.grace = grace
+        self._shown_at = float("inf")
+
+    def compose(self) -> ComposeResult:
+        conversation = self.conversation
+        with Vertical(id="dialog"):
+            yield Static(Content(f"DELETE {conversation.kind.upper()} #{conversation.id}"))
+            yield Static(Content(describe(conversation)), id="what", markup=False)
+            notes = ["Its full transcript and all of its sub-agents are deleted for good."]
+            if conversation.status in (STATUS_RUNNING, STATUS_OPEN):
+                notes.append(
+                    f"It is still marked {conversation.status}: if it is in use elsewhere, "
+                    "nothing more of it will be recorded."
+                )
+            yield Static(Content("\n".join(notes)), id="warning")
+            yield Static(Content("delete it?  y = delete · any other key = keep"), id="question", classes="waiting")
+
+    def on_mount(self) -> None:
+        self._shown_at = time.monotonic()
+        if self.grace > 0:
+            self.set_timer(self.grace, self._ready)
+        else:
+            self._ready()
+
+    def _ready(self) -> None:
+        self.query_one("#question").remove_class("waiting")
+
+    async def _on_key(self, event: events.Key) -> None:
+        event.stop()
+        event.prevent_default()
+        if time.monotonic() - self._shown_at < self.grace:
+            return
+        self.dismiss(event.character in ("y", "Y"))
+
+    def _on_paste(self, event: events.Paste) -> None:
+        event.stop()
+        event.prevent_default()
+
+    def interrupt(self) -> None:
+        self.dismiss(False)
+
+
 KIND_CYCLE: list[tuple[str, tuple[str, ...]]] = [
     ("chats + scans", (KIND_CHAT, KIND_SCAN)),
     ("chats", (KIND_CHAT,)),
@@ -133,6 +194,8 @@ class HistoryScreen(Screen[int | None]):
 
     BINDINGS = [
         Binding("tab", "cycle_kind", "kind", priority=True),
+        Binding("ctrl+d", "delete", "delete", priority=True),
+        Binding("ctrl+r", "resume", "resume scan", priority=True),
         Binding("escape", "close", "close"),
         Binding("down", "move(1)", show=False),
         Binding("up", "move(-1)", show=False),
@@ -140,11 +203,24 @@ class HistoryScreen(Screen[int | None]):
         Binding("pageup", "move(-10)", show=False),
     ]
 
-    def __init__(self, store: HistoryStore, query: str = "", *, standalone: bool = False) -> None:
+    def __init__(
+        self,
+        store: HistoryStore,
+        query: str = "",
+        *,
+        standalone: bool = False,
+        current_id: int | None = None,
+        resume_scan: Callable[[Conversation], str] | None = None,
+    ) -> None:
         super().__init__()
         self.store = store
         self.initial_query = query
         self.standalone = standalone
+        # The chat open behind this list; deleting it would pull the floor from under it.
+        self.current_id = current_id
+        # Asks a worker to continue a stuck scan; returns a status line or raises. Blocks.
+        self.resume_scan = resume_scan
+        self._resuming: set[int] = set()
         self._kind_index = 0
         self._rows: list[Conversation] = []
 
@@ -155,7 +231,8 @@ class HistoryScreen(Screen[int | None]):
         yield DataTable(cursor_type="row", zebra_stripes=True)
         yield Static(
             Content(
-                "enter open (chats resume, scans open read-only) · ↑↓ select · tab kind · esc "
+                "enter open (chats resume, scans open read-only) · ↑↓ select · tab kind · "
+                "ctrl+r resume stuck scan · ctrl+d delete · esc "
                 + ("quit" if self.standalone else "back")
             ),
             id="keys",
@@ -246,6 +323,60 @@ class HistoryScreen(Screen[int | None]):
     def action_cycle_kind(self) -> None:
         self._kind_index = (self._kind_index + 1) % len(KIND_CYCLE)
         self.refresh_rows()
+
+    def action_delete(self) -> None:
+        table = self.query_one(DataTable)
+        if not self._rows or not 0 <= table.cursor_row < len(self._rows):
+            return
+        conversation = self._rows[table.cursor_row]
+        if conversation.id == self.current_id:
+            self.notify("this chat is open right now; leave it before deleting it", severity="warning")
+            return
+        self.app.push_screen(
+            ConfirmDeleteScreen(conversation),
+            lambda confirmed: self._delete(conversation.id, table.cursor_row) if confirmed else None,
+        )
+
+    def action_resume(self) -> None:
+        table = self.query_one(DataTable)
+        if not self._rows or not 0 <= table.cursor_row < len(self._rows):
+            return
+        conversation = self._rows[table.cursor_row]
+        if conversation.kind != KIND_SCAN or conversation.status != STATUS_RUNNING:
+            self.notify("only scans still marked running can be resumed", severity="warning")
+            return
+        if self.resume_scan is None:
+            self.notify("resuming scans is not available here", severity="error")
+            return
+        if conversation.id in self._resuming:
+            return
+        self._resuming.add(conversation.id)
+        self.notify(f"checking whether scan #{conversation.id} is still running…", timeout=3)
+        self.run_worker(lambda: self._request_resume(conversation), thread=True)
+
+    def _request_resume(self, conversation: Conversation) -> None:
+        assert self.resume_scan is not None
+        try:
+            message, severity = self.resume_scan(conversation), "information"
+        except Exception as exc:
+            message, severity = f"cannot resume scan #{conversation.id}: {exc}", "error"
+        self.app.call_from_thread(self._resume_done, conversation.id, message, severity)
+
+    def _resume_done(self, conversation_id: int, message: str, severity: str) -> None:
+        self._resuming.discard(conversation_id)
+        self.notify(message, severity=severity, timeout=8)
+
+    def _delete(self, conversation_id: int, row: int) -> None:
+        try:
+            deleted = self.store.delete_conversation(conversation_id)
+        except Exception as exc:
+            self.notify(f"cannot delete #{conversation_id}: {exc}", severity="error", timeout=8)
+            return
+        if deleted:
+            self.notify(f"deleted conversation #{conversation_id}", timeout=3)
+        self.refresh_rows()
+        if self._rows:
+            self.query_one(DataTable).move_cursor(row=min(row, len(self._rows) - 1), scroll=False)
 
     def action_close(self) -> None:
         self.dismiss(None)

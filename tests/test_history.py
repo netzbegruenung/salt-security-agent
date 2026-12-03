@@ -122,6 +122,26 @@ def test_prune_keeps_recent_and_open(store: HistoryStore) -> None:
     assert store.events(old_done) == []
 
 
+def test_delete_conversation_takes_sub_agents_and_events(store: HistoryStore) -> None:
+    scan = Recorder.start(store, KIND_SCAN, "web-01")
+    child = scan.child("subagent", "web-01", title="#1: crons")
+    grandchild = child.child("subagent", "web-01", title="#1.1")
+    other = store.create_conversation(KIND_CHAT, "db-01")
+    child.message({"role": "user", "content": "x"})
+
+    assert store.delete_conversation(scan.conversation_id)
+    assert not store.delete_conversation(scan.conversation_id)
+    for gone in (scan, child, grandchild):
+        assert store.get_conversation(gone.conversation_id) is None
+        assert store.events(gone.conversation_id) == []
+    assert store.get_conversation(other) is not None
+
+    # A worker still writing to it fails quietly.
+    scan.message({"role": "user", "content": "late"})
+    scan.finish("done")
+    assert store.get_conversation(scan.conversation_id) is None
+
+
 def test_unwrap_untrusted() -> None:
     assert unwrap_untrusted(wrap_untrusted("a\nb", "abc123")) == ("a\nb", True)
     assert unwrap_untrusted("plain") == ("plain", False)

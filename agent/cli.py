@@ -156,6 +156,13 @@ def _minion_verifier(skip_key_check: bool):
     return verify
 
 
+def _resume_scan(conversation):
+    """Ask the workers to continue a stuck scan; imported lazily so chats need no broker."""
+    from agent.tasks import request_resume
+
+    return request_resume(conversation)
+
+
 @cli.command()
 @click.argument("minion", required=False)
 @click.option("--resume", "resume_id", type=int, default=None, help="Continue the chat with this conversation ID.")
@@ -229,6 +236,7 @@ def chat(
             chat_cfg=cfg.chat,
             session=session,
             verify_minion=verify,
+            resume_scan=_resume_scan,
         )
     )
 
@@ -278,6 +286,7 @@ def history(
             chat_cfg=cfg.chat,
             history_query=query,
             verify_minion=_minion_verifier(skip_key_check),
+            resume_scan=_resume_scan,
         )
     )
 

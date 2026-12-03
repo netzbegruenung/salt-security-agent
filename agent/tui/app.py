@@ -23,7 +23,7 @@ from textual.widgets import Static
 
 from agent.chat import ChatSession
 from agent.config import ChatConfig, LLMConfig, LookupConfig, SaltConfig
-from agent.history import KIND_CHAT, HistoryStore
+from agent.history import KIND_CHAT, Conversation, HistoryStore
 from agent.tui.input import ChatInput
 from agent.tui.screens import APPROVAL_GRACE_SECONDS, ApprovalScreen, HistoryScreen, ViewerScreen
 from agent.tui.text import format_duration
@@ -43,7 +43,8 @@ COMMANDS = ["/help", "/history", "/verbose", "/reset", "/context", "/quit"]
 HELP_TEXT = """\
 Commands
   /help      show this help
-  /history   search past chats and scans (by minion and time)
+  /history   search past chats and scans (by minion and time); in the list,
+             ctrl+r resumes a stuck scan and ctrl+d deletes a conversation
   /verbose   expand or collapse every tool output (also ctrl+o)
   /reset     start a new conversation with the same minion
   /context   show how much of the context budget is in use
@@ -371,6 +372,7 @@ class ChatApp(App[None]):
         session: ChatSession | None = None,
         history_query: str = "",
         verify_minion: Callable[[str], None] | None = None,
+        resume_scan: Callable[[Conversation], str] | None = None,
     ) -> None:
         super().__init__()
         self.store = store
@@ -381,6 +383,7 @@ class ChatApp(App[None]):
         self.initial_session = session
         self.history_query = history_query
         self.verify_minion = verify_minion
+        self.resume_scan = resume_scan
         self.chat_screen: ChatScreen | None = None
 
     def on_mount(self) -> None:
@@ -388,11 +391,15 @@ class ChatApp(App[None]):
             self._show_chat(self.initial_session)
         else:
             self.push_screen(
-                HistoryScreen(self.store, self.history_query, standalone=True),
+                self._history_screen(self.history_query, standalone=True),
                 self._picked_standalone,
             )
 
     # -- navigation ------------------------------------------------------------
+
+    def _history_screen(self, query: str = "", **kwargs: Any) -> HistoryScreen:
+        assert self.store is not None
+        return HistoryScreen(self.store, query, resume_scan=self.resume_scan, **kwargs)
 
     def _show_chat(self, session: ChatSession) -> None:
         if self.chat_screen is not None:
@@ -409,7 +416,8 @@ class ChatApp(App[None]):
         if self.chat_screen is not None and self.chat_screen.busy:
             self.notify("wait for the current turn to finish (or ctrl+c it)", severity="warning")
             return
-        self.push_screen(HistoryScreen(self.store), self._picked_from_chat)
+        current_id = self.chat_screen.session.conversation_id if self.chat_screen is not None else None
+        self.push_screen(self._history_screen(current_id=current_id), self._picked_from_chat)
 
     def _picked_standalone(self, conversation_id: int | None) -> None:
         if conversation_id is None:
@@ -417,7 +425,7 @@ class ChatApp(App[None]):
             return
         if not self._open(conversation_id):
             self.push_screen(
-                HistoryScreen(self.store, self.history_query, standalone=True),
+                self._history_screen(self.history_query, standalone=True),
                 self._picked_standalone,
             )
 
@@ -460,7 +468,7 @@ class ChatApp(App[None]):
 
     def _picked_standalone_reopen(self) -> None:
         self.push_screen(
-            HistoryScreen(self.store, self.history_query, standalone=True),
+            self._history_screen(self.history_query, standalone=True),
             self._picked_standalone,
         )
 
