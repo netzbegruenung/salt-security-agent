@@ -17,6 +17,7 @@ from agent.tools.minion_tools import (
     DEFAULT_READ_LINES,
     MAX_CONNECTION_ROWS,
     MAX_GREP_MATCHES,
+    MAX_LS_ENTRIES,
     MAX_READ_LINES,
     READ_PAGE_CHARS,
     file_minion,
@@ -51,7 +52,11 @@ INVESTIGATION_TOOLS = [
         "type": "function",
         "function": {
             "name": "ls_minion",
-            "description": "List files and directories at the given absolute path on the Salt minion.",
+            "description": (
+                "List files and directories at the given absolute path on the Salt minion "
+                f"(`ls -la`). Shows at most {MAX_LS_ENTRIES} entries; for larger directories, "
+                "list specific subdirectories instead."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {

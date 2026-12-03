@@ -37,6 +37,81 @@ def wrap_untrusted(content: str, nonce: str) -> str:
     )
 
 
+ELIDED_TOOL_RESULT = (
+    "[Output elided to fit the context window. Call the tool again with a narrower "
+    "query if you still need it.]"
+)
+
+
+def clip_tool_result(text: str, limit: int) -> str:
+    """Cut a tool result to about `limit` characters, keeping its start and its end."""
+    if len(text) <= limit:
+        return text
+    head = limit * 3 // 4
+    tail = limit - head
+    omitted = len(text) - head - tail
+    return (
+        f"{text[:head]}\n... [{omitted} characters omitted: the result exceeded {limit} "
+        "characters; narrow the query or page through it] ...\n"
+        f"{text[len(text) - tail:]}"
+    )
+
+
+def request_chars(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+) -> int:
+    """Size of a request as counted against the context budget: messages plus tool schemas."""
+    return len(json.dumps(messages)) + (len(json.dumps(tools)) if tools else 0)
+
+
+def fit_messages(
+    messages: list[dict[str, Any]],
+    budget: int,
+    tools: list[dict[str, Any]] | None = None,
+    label: str = "",
+) -> list[dict[str, Any]]:
+    """Return `messages` with the oldest tool results elided until the request fits `budget`.
+
+    The input list and its messages are left untouched; elided messages are copies that
+    keep their `tool_call_id`, so the conversation stays valid for the API.
+    """
+    size = request_chars(messages, tools)
+    if size <= budget:
+        return messages
+    original = size
+    fitted = list(messages)
+    elided = 0
+    for index, message in enumerate(fitted):
+        if size <= budget:
+            break
+        if message.get("role") != "tool":
+            continue
+        content = message.get("content")
+        if not isinstance(content, str) or len(content) <= len(ELIDED_TOOL_RESULT):
+            continue
+        replacement = {**message, "content": ELIDED_TOOL_RESULT}
+        size -= len(json.dumps(message)) - len(json.dumps(replacement))
+        fitted[index] = replacement
+        elided += 1
+    if elided:
+        logger.warning(
+            "Request for %s was %d chars (budget %d); elided %d old tool result(s) -> %d chars.",
+            label,
+            original,
+            budget,
+            elided,
+            size,
+        )
+    if size > budget:
+        logger.warning(
+            "Request for %s is still %d chars after eliding tool results (budget %d).",
+            label,
+            size,
+            budget,
+        )
+    return fitted
+
+
 PAYLOAD_PREVIEW_CHARS = 500
 
 
@@ -175,6 +250,14 @@ def stream_chat_completion(
             with client.stream("POST", url, headers=headers, json=request) as response:
                 if response.status_code >= 400:
                     response.read()
+                    if response.status_code < 500:
+                        logger.error(
+                            "Streaming request for %s returned %d: %s\n%s",
+                            label,
+                            response.status_code,
+                            response.text[:2000],
+                            describe_payload(request),
+                        )
                     if response.status_code < 500 or attempt >= SERVER_ERROR_MAX_RETRIES:
                         response.raise_for_status()
                     logger.warning(
@@ -265,9 +348,11 @@ def compact_history(
     if tail_start <= keep_head or tail_start >= len(messages):
         return messages
 
-    summarization_request = list(messages[:tail_start]) + [
-        {"role": "user", "content": COMPACTION_REQUEST}
-    ]
+    summarization_request = fit_messages(
+        list(messages[:tail_start]) + [{"role": "user", "content": COMPACTION_REQUEST}],
+        llm_cfg.context_char_budget,
+        label=f"{label} (compaction)",
+    )
 
     before_chars = len(json.dumps(messages))
     before_count = len(messages)

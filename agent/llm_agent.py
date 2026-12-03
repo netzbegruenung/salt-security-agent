@@ -22,8 +22,11 @@ from agent.history import (
 from agent.llm_client import (
     COMPACTION_KEEP_HEAD,
     COMPACTION_KEEP_TAIL,
+    clip_tool_result,
     compact_history,
+    fit_messages,
     post_with_retry,
+    request_chars,
     wrap_untrusted,
 )
 from agent.subagent import run_subagent
@@ -273,15 +276,7 @@ def run_agent(
         iterations_used = 0
         for iteration in range(MAX_ITERATIONS):
             iterations_used = iteration + 1
-            context_chars = len(json.dumps(messages))
-            if context_chars > char_budget:
-                logger.warning(
-                    "Context budget exceeded for minion %s (%d chars > %d); forcing report.",
-                    minion,
-                    context_chars,
-                    char_budget,
-                )
-                break
+            context_chars = request_chars(messages, tools)
             if (
                 context_chars > compaction_soft_limit
                 and len(messages) > COMPACTION_KEEP_HEAD + COMPACTION_KEEP_TAIL
@@ -304,6 +299,16 @@ def run_agent(
                 )
                 recorder.compaction(messages)
                 last_compacted_msg_count = len(messages)
+            messages = fit_messages(messages, char_budget, tools, f"minion {minion}")
+            context_chars = request_chars(messages, tools)
+            if context_chars > char_budget:
+                logger.warning(
+                    "Context budget exceeded for minion %s (%d chars > %d); forcing report.",
+                    minion,
+                    context_chars,
+                    char_budget,
+                )
+                break
             response = post_with_retry(
                 client,
                 f"{llm_cfg.url}/chat/completions",
@@ -360,7 +365,9 @@ def run_agent(
                 elif name in _TRUSTED_RESULT_TOOLS:
                     tool_content = result
                 else:
-                    tool_content = wrap_untrusted(result, nonce)
+                    tool_content = wrap_untrusted(
+                        clip_tool_result(result, llm_cfg.max_tool_result_chars), nonce
+                    )
 
                 add(
                     {
@@ -402,7 +409,7 @@ def run_agent(
             headers,
             {
                 "model": llm_cfg.model,
-                "messages": messages,
+                "messages": fit_messages(messages, char_budget, tools, f"minion {minion}"),
                 "tools": tools,
                 "tool_choice": {"type": "function", "function": {"name": "create_report"}},
             },

@@ -132,3 +132,34 @@ def test_process_list_is_capped(monkeypatch) -> None:
     output = _run_process_awk(monkeypatch, "\n".join(lines) + "\n")
     assert len(output) < minion_tools.MAX_PROCESS_LIST_CHARS + 200
     assert output.endswith(f"[process list truncated at {minion_tools.MAX_PROCESS_LIST_CHARS} characters]")
+
+
+def _run_ls(monkeypatch, path: str) -> str:
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("no sh available")
+
+    def fake_salt_run(minion: str, command: str, **_) -> str:
+        return subprocess.run([sh, "-c", command], capture_output=True, text=True).stdout.strip()
+
+    monkeypatch.setattr(minion_tools, "salt_run", fake_salt_run)
+    return minion_tools.ls_minion("web-01", path)
+
+
+def test_ls_is_capped(monkeypatch, tmp_path) -> None:
+    for i in range(minion_tools.MAX_LS_ENTRIES + 50):
+        (tmp_path / f"upload-{i:05d}-{'x' * 600}.jpg"[:250]).touch()
+    output = _run_ls(monkeypatch, str(tmp_path))
+    lines = output.splitlines()
+    # "total", ".", "..", then entries: 353 lines, of which 301 are shown.
+    assert len(lines) == minion_tools.MAX_LS_ENTRIES + 2
+    assert lines[-1] == f"... [52 more entries not shown; listing stopped at {minion_tools.MAX_LS_ENTRIES}]"
+    assert max(len(line) for line in lines) <= minion_tools.MAX_LS_LINE_CHARS
+
+
+def test_ls_small_directory_and_errors_pass_through(monkeypatch, tmp_path) -> None:
+    (tmp_path / "shell.php").touch()
+    output = _run_ls(monkeypatch, str(tmp_path))
+    assert "shell.php" in output
+    assert "not shown" not in output
+    assert "No such file" in _run_ls(monkeypatch, str(tmp_path / "missing"))

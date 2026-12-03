@@ -14,11 +14,16 @@ access_token = "sk-changeme"
 model = "gpt-4o"
 threat_model_path = "threat_models/"
 task_path = "tasks/"
-# Optional. Context window of the model in tokens (default 120000). When the
-# serialized message history exceeds context_window_tokens * context_char_multiplier
-# characters, the agent stops calling tools and is forced to emit its report.
+# Optional. Context window of the model in tokens (default 120000). Requests are
+# kept below context_window_tokens * context_char_multiplier characters (messages
+# plus tool schemas): the history is compacted at 80% of that, and the oldest tool
+# results are elided if a request would still exceed it. Lower the multiplier if
+# the API still rejects requests as too long (hashes and hex dumps tokenize badly).
 # context_window_tokens = 120000
 # context_char_multiplier = 3.0
+# Optional. Longer tool results are cut to this many characters (start and end
+# kept) before they enter the context (default 40000).
+# max_tool_result_chars = 40000
 # Optional. HTTP timeout in seconds for LLM API requests (default 300).
 # request_timeout_seconds = 300
 

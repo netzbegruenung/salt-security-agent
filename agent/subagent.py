@@ -9,7 +9,13 @@ import httpx
 
 from agent.config import LLMConfig, SaltConfig, SubagentConfig
 from agent.history import STATUS_DONE, STATUS_NO_REPORT, AnyRecorder, NullRecorder
-from agent.llm_client import post_with_retry, wrap_untrusted
+from agent.llm_client import (
+    clip_tool_result,
+    fit_messages,
+    post_with_retry,
+    request_chars,
+    wrap_untrusted,
+)
 from agent.tools.registry import (
     SCAN_FILE_READS_PROMPT,
     SUBMIT_FINDINGS_TOOL,
@@ -113,7 +119,8 @@ def run_subagent(
 
     for iteration in range(subagent_cfg.max_iterations):
         iterations_used = iteration + 1
-        context_chars = len(json.dumps(messages))
+        messages[:] = fit_messages(messages, llm_cfg.context_char_budget, subagent_tools, label)
+        context_chars = request_chars(messages, subagent_tools)
         if context_chars > llm_cfg.context_char_budget:
             logger.warning(
                 "Context budget exceeded for %s (%d chars > %d); forcing findings.",
@@ -198,7 +205,9 @@ def run_subagent(
                 {
                     "role": "tool",
                     "tool_call_id": tool_call["id"],
-                    "content": wrap_untrusted(result, nonce),
+                    "content": wrap_untrusted(
+                        clip_tool_result(result, llm_cfg.max_tool_result_chars), nonce
+                    ),
                 },
                 tool=name,
                 failed=failed,
@@ -236,7 +245,9 @@ def run_subagent(
             headers,
             {
                 "model": llm_cfg.model,
-                "messages": messages,
+                "messages": fit_messages(
+                    messages, llm_cfg.context_char_budget, subagent_tools, label
+                ),
                 "tools": subagent_tools,
                 "tool_choice": {"type": "function", "function": {"name": "submit_findings"}},
             },

@@ -25,6 +25,10 @@ MAX_READ_LINE_CHARS = 1000
 READ_PAGE_CHARS = 30_000
 MAX_READ_CHARS = 200_000
 
+# Limits for `ls_minion`.
+MAX_LS_ENTRIES = 300
+MAX_LS_LINE_CHARS = 500
+
 # Limits for `get_processes`, whose output opens every scan prompt.
 MAX_PROCESS_LINE_CHARS = 400
 MAX_PROCESS_LIST_CHARS = 100_000
@@ -100,9 +104,18 @@ def _strip_salt_prefix(minion: str, line: str) -> str:
 
 
 def ls_minion(minion: str, path: str) -> str:
-    """Run 'ls -la <path>' on the given Salt minion."""
+    """Run 'ls -la <path>' on the given Salt minion.
+
+    Capped on the minion at MAX_LS_ENTRIES entries of MAX_LS_LINE_CHARS each: upload
+    and cache directories hold tens of thousands of files.
+    """
     validate_path(path)
-    return salt_run(minion, f"ls -la -- {shlex.quote(path)}")
+    cap = (
+        f"awk 'NR<={MAX_LS_ENTRIES + 1}{{print substr($0,1,{MAX_LS_LINE_CHARS});next}} "
+        f'END{{if(NR>{MAX_LS_ENTRIES + 1})print "... [" NR-{MAX_LS_ENTRIES + 1} '
+        f'" more entries not shown; listing stopped at {MAX_LS_ENTRIES}]"}}\''
+    )
+    return salt_run(minion, f"ls -la -- {shlex.quote(path)} 2>&1 | {cap}")
 
 
 def file_minion(minion: str, path: str) -> str:

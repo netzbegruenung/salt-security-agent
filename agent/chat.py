@@ -33,8 +33,11 @@ from agent.llm_agent import resolve_for_minion
 from agent.llm_client import (
     COMPACTION_KEEP_HEAD,
     COMPACTION_KEEP_TAIL,
+    clip_tool_result,
     compact_history,
+    fit_messages,
     post_with_retry,
+    request_chars,
     stream_chat_completion,
     wrap_untrusted,
 )
@@ -313,7 +316,7 @@ class ChatSession:
 
     @property
     def context_chars(self) -> int:
-        return len(json.dumps(self.messages))
+        return request_chars(self.messages, CHAT_TOOLS)
 
     # -- recording -------------------------------------------------------------
 
@@ -403,15 +406,18 @@ class ChatSession:
             observer, f"Tool-call limit ({max_rounds} rounds) reached; asking for a summary."
         )
         self._add({"role": "user", "content": TOOL_LIMIT_REQUEST}, auto=True)
+        messages = fit_messages(self.messages, self.llm_cfg.context_char_budget, label=label)
         message, _ = self._complete(
-            {"model": self.llm_cfg.model, "messages": self.messages}, label, observer
+            {"model": self.llm_cfg.model, "messages": messages}, label, observer
         )
         self._add(message)
 
     def _payload(self) -> dict[str, Any]:
         return {
             "model": self.llm_cfg.model,
-            "messages": self.messages,
+            "messages": fit_messages(
+                self.messages, self.llm_cfg.context_char_budget, CHAT_TOOLS, f"chat {self.minion}"
+            ),
             "tools": CHAT_TOOLS,
             "tool_choice": "auto",
         }
@@ -561,8 +567,9 @@ class ChatSession:
                 result = f"ERROR: {exc}"
                 failed = True
             observer.on_tool_end(name, result, failed=failed)
+            clipped = clip_tool_result(result, self.llm_cfg.max_tool_result_chars)
             self._append_tool_result(
-                tool_call, wrap_untrusted(result, self.nonce), name=name, failed=failed
+                tool_call, wrap_untrusted(clipped, self.nonce), name=name, failed=failed
             )
 
         if cancelled:
