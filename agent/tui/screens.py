@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
 from typing import Any, Callable
 
 from rich.text import Text
@@ -14,7 +15,8 @@ from textual.content import Content
 from textual.screen import ModalScreen, Screen
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import DataTable, Input, Markdown, Static
+from textual.widgets import DataTable, Input, Markdown, OptionList, Static
+from textual.widgets.option_list import Option
 
 from agent.history import (
     KIND_CHAT,
@@ -166,6 +168,148 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+@dataclass(frozen=True)
+class NewTarget:
+    """What to start: one minion, or every accepted minion when `minion` is None (scans only)."""
+
+    minion: str | None
+
+
+class NewConversationScreen(ModalScreen[NewTarget | None]):
+    """Pick the minion for a new chat or scan.
+
+    The accepted minions are loaded on a thread through `list_minions`; without it, or
+    if that fails, a typed minion ID is used as is (it is still checked when started).
+    """
+
+    DEFAULT_CSS = """
+    NewConversationScreen { align: center middle; }
+    NewConversationScreen #dialog {
+        width: 90%; max-width: 80; height: 80%;
+        border: thick $primary; background: $surface; padding: 0 1;
+    }
+    NewConversationScreen #title { text-style: bold; }
+    NewConversationScreen #status { color: $text-muted; }
+    NewConversationScreen OptionList { height: 1fr; }
+    NewConversationScreen #keys { color: $text-muted; }
+    """
+
+    BINDINGS = [
+        Binding("escape", "close", "cancel"),
+        Binding("down", "move(1)", show=False, priority=True),
+        Binding("up", "move(-1)", show=False, priority=True),
+        Binding("pagedown", "move(10)", show=False, priority=True),
+        Binding("pageup", "move(-10)", show=False, priority=True),
+    ]
+
+    def __init__(
+        self,
+        kind: str,
+        list_minions: Callable[[], list[str]] | None,
+        query: str = "",
+    ) -> None:
+        super().__init__()
+        self.kind = kind
+        self.list_minions = list_minions
+        self.initial_query = query
+        self.minions: list[str] | None = None
+        self._error: str | None = None
+        self._shown: list[NewTarget] = []
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog"):
+            yield Static(Content(f"New {self.kind}"), id="title")
+            yield Input(value=self.initial_query, placeholder="minion ID", id="minion")
+            yield Static(id="status")
+            yield OptionList()
+            yield Static(Content(f"enter start {self.kind} · ↑↓ select · esc cancel"), id="keys")
+
+    def on_mount(self) -> None:
+        self.query_one(Input).focus()
+        self.refresh_options()
+        if self.list_minions is not None:
+            self.run_worker(self._load, thread=True)
+
+    def _load(self) -> None:
+        assert self.list_minions is not None
+        try:
+            minions, error = sorted(self.list_minions()), None
+        except Exception as exc:
+            minions, error = None, f"cannot list minions: {exc}"
+        self.app.call_from_thread(self._loaded, minions, error)
+
+    def _loaded(self, minions: list[str] | None, error: str | None) -> None:
+        self.minions = minions
+        self._error = error
+        self.refresh_options()
+
+    def refresh_options(self) -> None:
+        text = self.query_one(Input).value.strip()
+        terms = text.lower().split()
+        matches = [m for m in self.minions or [] if all(term in m.lower() for term in terms)]
+        shown = [NewTarget(m) for m in matches]
+        if self.minions is None and text and " " not in text:
+            shown.append(NewTarget(text))
+        # Last and never preselected, so a hasty enter cannot scan everything.
+        if self.kind == KIND_SCAN and not terms:
+            shown.append(NewTarget(None))
+        self._shown = shown
+
+        options = self.query_one(OptionList)
+        options.clear_options()
+        options.add_options(
+            Option(Text("all accepted minions", style="bold") if t.minion is None else Text(sanitize(t.minion)))
+            for t in shown
+        )
+        exact = next((i for i, t in enumerate(shown) if t.minion == text), None)
+        if exact is not None:
+            options.highlighted = exact
+        elif shown and shown[0].minion is not None:
+            options.highlighted = 0
+
+        if self._error:
+            status = f"{self._error} · type a minion ID"
+        elif self.list_minions is None:
+            status = "salt-key check is off · type a minion ID"
+        elif self.minions is None:
+            status = "loading minions…"
+        else:
+            status = f"{len(matches)} of {len(self.minions)} accepted minion(s)"
+        self.query_one("#status", Static).update(Content(status))
+
+    @on(Input.Changed)
+    def _changed(self) -> None:
+        self.refresh_options()
+
+    @on(Input.Submitted)
+    def _submitted(self) -> None:
+        self._pick(self.query_one(OptionList).highlighted)
+
+    @on(OptionList.OptionSelected)
+    def _selected(self, event: OptionList.OptionSelected) -> None:
+        self._pick(event.option_index)
+
+    def _pick(self, index: int | None) -> None:
+        if index is None or not 0 <= index < len(self._shown):
+            return
+        self.dismiss(self._shown[index])
+
+    def action_move(self, delta: int) -> None:
+        options = self.query_one(OptionList)
+        if not self._shown:
+            return
+        if options.highlighted is None:
+            options.highlighted = 0 if delta > 0 else len(self._shown) - 1
+        else:
+            options.highlighted = max(0, min(len(self._shown) - 1, options.highlighted + delta))
+
+    def action_close(self) -> None:
+        self.dismiss(None)
+
+    def interrupt(self) -> None:
+        self.dismiss(None)
+
+
 KIND_CYCLE: list[tuple[str, tuple[str, ...]]] = [
     ("chats + scans", (KIND_CHAT, KIND_SCAN)),
     ("chats", (KIND_CHAT,)),
@@ -194,6 +338,8 @@ class HistoryScreen(Screen[int | None]):
 
     BINDINGS = [
         Binding("tab", "cycle_kind", "kind", priority=True),
+        Binding("ctrl+n", "new('chat')", "new chat", priority=True),
+        Binding("ctrl+s", "new('scan')", "new scan", priority=True),
         Binding("ctrl+d", "delete", "delete", priority=True),
         Binding("ctrl+r", "resume", "resume scan", priority=True),
         Binding("escape", "close", "close"),
@@ -225,14 +371,14 @@ class HistoryScreen(Screen[int | None]):
         self._rows: list[Conversation] = []
 
     def compose(self) -> ComposeResult:
-        yield Static(Content("Conversation history"), id="title")
+        yield Static(Content("Conversations"), id="title")
         yield Input(value=self.initial_query, placeholder="web-01 7d", id="query")
         yield Static(id="filters")
         yield DataTable(cursor_type="row", zebra_stripes=True)
         yield Static(
             Content(
-                "enter open (chats resume, scans open read-only) · ↑↓ select · tab kind · "
-                "ctrl+r resume stuck scan · ctrl+d delete · esc "
+                "enter open · ↑↓ select · tab kind · ctrl+n new chat · ctrl+s new scan · "
+                "ctrl+r resume scan · ctrl+d delete · esc "
                 + ("quit" if self.standalone else "back")
             ),
             id="keys",
@@ -323,6 +469,10 @@ class HistoryScreen(Screen[int | None]):
     def action_cycle_kind(self) -> None:
         self._kind_index = (self._kind_index + 1) % len(KIND_CYCLE)
         self.refresh_rows()
+
+    def action_new(self, kind: str) -> None:
+        query = " ".join(parse_query(self.query_one(Input).value).minion_terms)
+        self.app.new_conversation(kind, query)  # type: ignore[attr-defined]
 
     def action_delete(self) -> None:
         table = self.query_one(DataTable)

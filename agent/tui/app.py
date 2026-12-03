@@ -23,9 +23,16 @@ from textual.widgets import Static
 
 from agent.chat import ChatSession
 from agent.config import ChatConfig, LLMConfig, LookupConfig, SaltConfig
-from agent.history import KIND_CHAT, Conversation, HistoryStore
+from agent.history import KIND_CHAT, KIND_SCAN, Conversation, HistoryStore
 from agent.tui.input import ChatInput
-from agent.tui.screens import APPROVAL_GRACE_SECONDS, ApprovalScreen, HistoryScreen, ViewerScreen
+from agent.tui.screens import (
+    APPROVAL_GRACE_SECONDS,
+    ApprovalScreen,
+    HistoryScreen,
+    NewConversationScreen,
+    NewTarget,
+    ViewerScreen,
+)
 from agent.tui.text import format_duration
 from agent.tui.widgets import (
     ApprovalRecord,
@@ -38,13 +45,16 @@ from agent.tui.widgets import (
     widgets_from_events,
 )
 
-COMMANDS = ["/help", "/history", "/verbose", "/reset", "/context", "/quit"]
+COMMANDS = ["/help", "/history", "/new", "/scan", "/verbose", "/reset", "/context", "/quit"]
 
 HELP_TEXT = """\
 Commands
   /help      show this help
   /history   search past chats and scans (by minion and time); in the list,
-             ctrl+r resumes a stuck scan and ctrl+d deletes a conversation
+             ctrl+n / ctrl+s start a chat / scan, ctrl+r resumes a stuck scan
+             and ctrl+d deletes a conversation
+  /new       start a chat with another minion (this chat is closed)
+  /scan      queue a scan of a minion, or of all of them
   /verbose   expand or collapse every tool output (also ctrl+o)
   /reset     start a new conversation with the same minion
   /context   show how much of the context budget is in use
@@ -321,6 +331,10 @@ class ChatScreen(Screen[None]):
             )
         elif command == "/history":
             self.app.open_history()  # type: ignore[attr-defined]
+        elif command == "/new":
+            self.app.new_conversation(KIND_CHAT)  # type: ignore[attr-defined]
+        elif command == "/scan":
+            self.app.new_conversation(KIND_SCAN)  # type: ignore[attr-defined]
         else:
             await transcript.mount(Notice(f"! unknown command: {command} (try /help)"))
         transcript.anchor()
@@ -373,6 +387,8 @@ class ChatApp(App[None]):
         history_query: str = "",
         verify_minion: Callable[[str], None] | None = None,
         resume_scan: Callable[[Conversation], str] | None = None,
+        list_minions: Callable[[], list[str]] | None = None,
+        start_scan: Callable[[str | None], str] | None = None,
     ) -> None:
         super().__init__()
         self.store = store
@@ -384,6 +400,10 @@ class ChatApp(App[None]):
         self.history_query = history_query
         self.verify_minion = verify_minion
         self.resume_scan = resume_scan
+        # Accepted minions for the new-chat/scan picker; None: type the ID by hand.
+        self.list_minions = list_minions
+        # Queues a scan of one minion (None: all accepted); returns a status line or raises. Blocks.
+        self.start_scan = start_scan
         self.chat_screen: ChatScreen | None = None
 
     def on_mount(self) -> None:
@@ -418,6 +438,56 @@ class ChatApp(App[None]):
             return
         current_id = self.chat_screen.session.conversation_id if self.chat_screen is not None else None
         self.push_screen(self._history_screen(current_id=current_id), self._picked_from_chat)
+
+    def new_conversation(self, kind: str, query: str = "") -> None:
+        """Ask for a minion, then start a chat with it or queue a scan of it."""
+        if kind == KIND_CHAT and self.chat_screen is not None and self.chat_screen.busy:
+            self.notify("wait for the current turn to finish (or ctrl+c it)", severity="warning")
+            return
+        if kind == KIND_SCAN and self.start_scan is None:
+            self.notify("starting scans is not available here", severity="error")
+            return
+        self.push_screen(
+            NewConversationScreen(kind, self.list_minions, query),
+            lambda target: self._start_new(kind, target),
+        )
+
+    def _start_new(self, kind: str, target: NewTarget | None) -> None:
+        if target is None:
+            return
+        if kind == KIND_SCAN:
+            self.notify(f"queuing a scan of {target.minion or 'all accepted minions'}…", timeout=3)
+            self.run_worker(lambda: self._queue_scan(target.minion), thread=True)
+            return
+        assert target.minion is not None
+        if self.chat_screen is not None and self.chat_screen.busy:
+            self.notify("wait for the current turn to finish (or ctrl+c it)", severity="warning")
+            return
+        try:
+            if self.verify_minion is not None:
+                self.verify_minion(target.minion)
+            session = ChatSession(
+                minion=target.minion,
+                llm_cfg=self.llm_cfg,
+                salt_cfg=self.salt_cfg,
+                store=self.store,
+                lookup_cfg=self.lookup_cfg,
+                chat_cfg=self.chat_cfg,
+            )
+        except Exception as exc:
+            self.notify(f"cannot start a chat with {target.minion}: {exc}", severity="error", timeout=8)
+            return
+        self._show_chat(session)
+
+    def _queue_scan(self, minion: str | None) -> None:
+        assert self.start_scan is not None
+        try:
+            if minion is not None and self.verify_minion is not None:
+                self.verify_minion(minion)
+            message, severity = self.start_scan(minion), "information"
+        except Exception as exc:
+            message, severity = f"scan not queued: {exc}", "error"
+        self.call_from_thread(self.notify, message, severity=severity, timeout=8)
 
     def _picked_standalone(self, conversation_id: int | None) -> None:
         if conversation_id is None:

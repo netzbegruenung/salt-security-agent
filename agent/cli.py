@@ -62,7 +62,8 @@ def beat(config: str, loglevel: str, schedule: str | None) -> None:
 @click.argument("minion", required=False)
 @click.option("--all", "scan_all", is_flag=True, help="Scan all accepted minions.")
 @click.option("--config", default=DEFAULT_CONFIG_PATH, show_default=True, help="Path to config file.")
-def scan(minion: str | None, scan_all: bool, config: str) -> None:
+@click.option("--force", is_flag=True, help="Queue the scan even if one is already queued or running.")
+def scan(minion: str | None, scan_all: bool, config: str, force: bool) -> None:
     """Scan a specific MINION immediately (enqueued via Celery)."""
     os.environ[CONFIG_PATH_ENV_VAR] = config
 
@@ -71,7 +72,7 @@ def scan(minion: str | None, scan_all: bool, config: str) -> None:
     if not scan_all and not minion:
         raise click.UsageError("Provide a MINION argument or use --all.")
 
-    from agent.tasks import scan_minion
+    from agent.tasks import enqueue_scans
     from agent.scheduler import _list_accepted_minions
 
     minions = _list_accepted_minions()
@@ -80,10 +81,12 @@ def scan(minion: str | None, scan_all: bool, config: str) -> None:
         if not minions:
             click.echo("No accepted minions found.")
             return
-        for m in minions:
-            result = scan_minion.delay(m)
-            click.echo(f"{m}: enqueued (task ID: {result.id})")
-        click.echo(f"Enqueued {len(minions)} scan task(s).")
+        enqueued, refused = enqueue_scans(minions, force=force)
+        for m, task_id in enqueued:
+            click.echo(f"{m}: enqueued (task ID: {task_id})")
+        for m, reason in refused:
+            click.echo(f"{m}: skipped, {reason}")
+        click.echo(f"Enqueued {len(enqueued)} scan task(s).")
         return
 
     if minion not in minions:
@@ -92,8 +95,10 @@ def scan(minion: str | None, scan_all: bool, config: str) -> None:
             param_hint="MINION",
         )
 
-    result = scan_minion.delay(minion)
-    click.echo(f"Task enqueued. ID: {result.id}")
+    enqueued, refused = enqueue_scans([minion], force=force)
+    if refused:
+        raise click.ClickException(f"{refused[0][1]}; pass --force to queue it anyway.")
+    click.echo(f"Task enqueued. ID: {enqueued[0][1]}")
 
 
 def _route_logs_away_from_terminal(log_file: str | None) -> None:
@@ -163,6 +168,33 @@ def _resume_scan(conversation):
     return request_resume(conversation)
 
 
+def _list_minions() -> list[str]:
+    from agent.scheduler import _list_accepted_minions
+
+    return _list_accepted_minions()
+
+
+def _start_scan(minion: str | None) -> str:
+    """Queue a scan from the TUI; None scans every accepted minion. Returns a status line or raises."""
+    from agent.tasks import ScanRefused, enqueue_scans
+
+    minions = [minion] if minion is not None else _list_minions()
+    if not minions:
+        raise ScanRefused("no accepted minions found")
+    enqueued, refused = enqueue_scans(minions)
+    if minion is not None:
+        if refused:
+            raise ScanRefused(refused[0][1])
+        return f"scan of {minion} queued (task {enqueued[0][1]})"
+    if not enqueued:
+        raise ScanRefused(f"nothing queued: all {len(refused)} minion(s) already have a scan queued or running")
+    message = f"{len(enqueued)} scan(s) queued"
+    if refused:
+        skipped = ", ".join(m for m, _ in refused[:5]) + (", …" if len(refused) > 5 else "")
+        message += f"; {len(refused)} skipped, already queued or running: {skipped}"
+    return message
+
+
 @cli.command()
 @click.argument("minion", required=False)
 @click.option("--resume", "resume_id", type=int, default=None, help="Continue the chat with this conversation ID.")
@@ -179,8 +211,9 @@ def chat(
     """Investigate MINION interactively in a terminal chat.
 
     Unlike a scan, this session can read arbitrary files from the minion — every such
-    call has to be approved by you before it runs. Without MINION, a search dialog over
-    past conversations opens; --resume continues a past chat directly.
+    call has to be approved by you before it runs. Without MINION, the conversation list
+    opens: start new chats and scans there, or review and continue past ones. --resume
+    continues a past chat directly.
     """
     os.environ[CONFIG_PATH_ENV_VAR] = config
 
@@ -237,6 +270,8 @@ def chat(
             session=session,
             verify_minion=verify,
             resume_scan=_resume_scan,
+            list_minions=None if skip_key_check else _list_minions,
+            start_scan=_start_scan,
         )
     )
 
@@ -287,6 +322,8 @@ def history(
             history_query=query,
             verify_minion=_minion_verifier(skip_key_check),
             resume_scan=_resume_scan,
+            list_minions=None if skip_key_check else _list_minions,
+            start_scan=_start_scan,
         )
     )
 

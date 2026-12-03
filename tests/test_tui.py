@@ -12,7 +12,13 @@ from agent.history import KIND_CHAT, KIND_SCAN, Recorder
 from agent.llm_client import wrap_untrusted
 from agent.tui.app import ChatApp, ChatScreen
 from agent.tui.input import ChatInput
-from agent.tui.screens import ApprovalScreen, ConfirmDeleteScreen, HistoryScreen, ViewerScreen
+from agent.tui.screens import (
+    ApprovalScreen,
+    ConfirmDeleteScreen,
+    HistoryScreen,
+    NewConversationScreen,
+    ViewerScreen,
+)
 from agent.tui.widgets import ApprovalRecord, SubagentLink, ToolCall, Transcript, UserMessage
 
 GRACE = 0.3
@@ -396,3 +402,110 @@ async def test_history_cannot_delete_the_open_chat(store, llm_cfg, salt_cfg) -> 
         await pilot.pause()
         assert app.screen is history
         assert store.get_conversation(chat_id) is not None
+
+
+async def _open_picker(pilot, *keys: str) -> NewConversationScreen:
+    await pilot.press(*keys)
+    await _wait_for(pilot, lambda: isinstance(pilot.app.screen, NewConversationScreen))
+    picker = pilot.app.screen
+    if picker.list_minions is not None:
+        await _wait_for(pilot, lambda: picker.minions is not None or picker._error is not None)
+    return picker
+
+
+async def test_new_chat_from_the_history_list(store, llm_cfg, salt_cfg) -> None:
+    verified: list[str] = []
+    app = ChatApp(
+        store,
+        llm_cfg,
+        salt_cfg,
+        verify_minion=verified.append,
+        list_minions=lambda: ["web-01", "db-01", "db-02"],
+    )
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        picker = await _open_picker(pilot, "ctrl+n")
+        assert [t.minion for t in picker._shown] == ["db-01", "db-02", "web-01"]
+        await pilot.press(*"db", "down", "enter")
+        await _wait_for(pilot, lambda: isinstance(app.screen, ChatScreen))
+        assert app.chat_screen.session.minion == "db-02"
+        assert verified == ["db-02"]
+
+        # /new from inside the chat replaces it.
+        first = app.chat_screen
+        await _open_picker(pilot, *"/new", "enter")
+        await pilot.press(*"web", "enter")
+        await _wait_for(pilot, lambda: isinstance(app.screen, ChatScreen) and app.chat_screen is not first)
+        assert app.chat_screen.session.minion == "web-01"
+
+
+async def test_new_chat_prefills_the_minion_search(store, llm_cfg, salt_cfg) -> None:
+    app = ChatApp(store, llm_cfg, salt_cfg, history_query="db 7d", list_minions=lambda: ["web-01", "db-01"])
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        picker = await _open_picker(pilot, "ctrl+n")
+        assert picker.query_one("#minion").value == "db"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(app.screen, HistoryScreen)
+
+
+async def test_typed_minion_when_listing_fails(store, llm_cfg, salt_cfg) -> None:
+    def broken() -> list[str]:
+        raise RuntimeError("salt-key not found")
+
+    app = ChatApp(store, llm_cfg, salt_cfg, list_minions=broken)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        picker = await _open_picker(pilot, "ctrl+n")
+        assert "salt-key not found" in str(picker.query_one("#status").render())
+        await pilot.press(*"mail-01", "enter")
+        await _wait_for(pilot, lambda: isinstance(app.screen, ChatScreen))
+        assert app.chat_screen.session.minion == "mail-01"
+
+
+async def test_new_scan_from_the_history_list(store, llm_cfg, salt_cfg) -> None:
+    started: list[str | None] = []
+
+    def start_scan(minion: str | None) -> str:
+        started.append(minion)
+        if minion == "db-01":
+            raise RuntimeError("a scan of db-01 is already queued or running")
+        return f"queued {minion or 'all'}"
+
+    app = ChatApp(store, llm_cfg, salt_cfg, list_minions=lambda: ["web-01", "db-01"], start_scan=start_scan)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        picker = await _open_picker(pilot, "ctrl+s")
+        assert [t.minion for t in picker._shown] == ["db-01", "web-01", None]
+        await pilot.press(*"web", "enter")
+        await _wait_for(pilot, lambda: started == ["web-01"])
+        await _wait_for(pilot, lambda: any(n.message == "queued web-01" for n in app._notifications))
+        assert isinstance(app.screen, HistoryScreen)
+
+        await _open_picker(pilot, "ctrl+s")
+        await pilot.press(*"db-01", "enter")
+        await _wait_for(
+            pilot, lambda: any("already queued" in n.message and n.severity == "error" for n in app._notifications)
+        )
+
+        # "all" is last and needs an explicit selection.
+        picker = await _open_picker(pilot, "ctrl+s")
+        assert picker.query_one("OptionList").highlighted == 0
+        await pilot.press("down", "down", "enter")
+        await _wait_for(pilot, lambda: started[-1:] == [None])
+
+
+async def test_no_new_chat_while_a_turn_runs(store, llm_cfg, salt_cfg) -> None:
+    session = ChatSession("web-01", llm_cfg, salt_cfg, store)
+    app = ChatApp(store, llm_cfg, salt_cfg, session=session)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await pilot.pause()
+        app.chat_screen.busy = True
+        app.new_conversation("chat")
+        await pilot.pause()
+        assert isinstance(app.screen, ChatScreen)
+        app.new_conversation("scan")  # no start_scan given
+        await pilot.pause()
+        assert isinstance(app.screen, ChatScreen)
+        app.chat_screen.busy = False

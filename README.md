@@ -295,8 +295,9 @@ The input field is a multi-line editor:
 | `ctrl+c` | cancel the running turn, clear the input, or quit when it is empty |
 
 Pasting multi-line text inserts it without sending. In-session commands: `/help`,
-`/history` (see below), `/verbose`, `/reset` (start a new conversation), `/context`,
-`/quit`. You can type the next message while the model is still working. When the
+`/history` (see below), `/new` (chat with another minion; closes this chat), `/scan`
+(queue a scan, see [Starting chats and scans](#starting-chats-and-scans)), `/verbose`,
+`/reset` (start a new conversation), `/context`, `/quit`. You can type the next message while the model is still working. When the
 conversation approaches the configured context budget it is compacted automatically,
 exactly as in a scan.
 
@@ -373,7 +374,9 @@ salt-security-agent history --minion web --since 7d  # pre-filled search
 salt-security-agent chat                             # same dialog, no minion given
 ```
 
-or `/history` inside a chat. The dialog has one search field that matches parts of the
+or `/history` inside a chat. `salt-security-agent chat` is the entry point to everything:
+from this list you can also start new chats and scans (see
+[Starting chats and scans](#starting-chats-and-scans)). The dialog has one search field that matches parts of the
 minion ID and understands time filters (`today`, `yesterday`, `30m`, `24h`, `7d`, `2w`,
 `2026-11-30`, `2026-11-01..2026-11-15`, `kind:chat`). `tab` cycles the kind shown.
 `enter` opens the selected conversation:
@@ -419,6 +422,23 @@ good. A scan that is still `running` or a chat that is still `open` can be delet
 for example one a killed worker left behind; if it is in fact still in use, its later
 steps are not recorded. The chat you opened the list from cannot be deleted.
 
+#### Starting chats and scans
+
+In the list, `ctrl+n` starts a new chat and `ctrl+s` queues a new scan (`/new` and
+`/scan` do the same inside a chat). A dialog lists the accepted minions from `salt-key`,
+pre-filtered by the minion part of your search; type to narrow it, `↑↓` to select,
+`enter` to start. For scans, the last entry, **all accepted minions**, queues one scan per
+minion; it is never preselected. With `--skip-key-check` or when `salt-key` fails, type
+the minion ID instead.
+
+A new chat replaces the one you came from (it is closed, not lost). A scan is queued for
+the workers exactly like `salt-security-agent scan`, so this machine needs access to the
+broker; the scan appears in the list once a worker starts it. A minion that already has a
+scan queued or running is refused (with "all", it is skipped). This uses the scheduler's
+in-progress lock, which also stops Beat from dispatching a second scan of it. After a
+scan fails for good, the lock stays until it expires (4 hours);
+`salt-security-agent scan <minion> --force` queues one anyway.
+
 The database contains whatever the agent read from your minions — process lists, file
 contents you approved in chats, sub-agent findings — so treat it as sensitive. It is
 created with mode `0600`; run the worker and chats as the same user (or give that file's
@@ -452,6 +472,13 @@ salt-security-agent beat
 
 Run both in separate terminals (or use a process supervisor like systemd or supervisord).
 Example systemd units are provided under `examples/systemd/`.
+
+Open the conversation list, from which you start chats and scans and review past ones
+(see [Conversation history](#conversation-history)):
+
+```bash
+salt-security-agent chat
+```
 
 Investigate a single minion interactively (see [Interactive chat](#interactive-chat)):
 

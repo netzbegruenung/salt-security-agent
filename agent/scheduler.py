@@ -104,6 +104,22 @@ def mark_scanned(broker_url: str, minion: str) -> None:
     r.delete(_in_progress_key(minion))
 
 
+def acquire_in_progress(broker_url: str, minion: str) -> bool:
+    """Take the in-progress lock for a manual scan; False if a scan already holds it."""
+    r = _redis_client(broker_url)
+    return bool(r.set(_in_progress_key(minion), "1", nx=True, ex=IN_PROGRESS_TTL))
+
+
+def release_in_progress(broker_url: str, minion: str) -> None:
+    _redis_client(broker_url).delete(_in_progress_key(minion))
+
+
+def in_progress_remaining(broker_url: str, minion: str) -> int | None:
+    """Seconds until the in-progress lock expires, or None if there is none."""
+    ttl = _redis_client(broker_url).ttl(_in_progress_key(minion))
+    return ttl if ttl is not None and ttl >= 0 else None
+
+
 def refresh_in_progress(broker_url: str, minion: str) -> None:
     """Reset the in-progress lock TTL so it covers actual scan execution, not just queue dwell time."""
     r = _redis_client(broker_url)

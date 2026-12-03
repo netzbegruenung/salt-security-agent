@@ -6,7 +6,15 @@ from datetime import date
 from agent.celery_app import app, cfg
 from agent.history import KIND_SCAN, STATUS_FAILED, STATUS_RUNNING, Conversation, Recorder, open_store
 from agent.llm_agent import resume_agent, run_agent
-from agent.scheduler import IN_PROGRESS_TTL, mark_scanned, pick_next_minion, refresh_in_progress
+from agent.scheduler import (
+    IN_PROGRESS_TTL,
+    acquire_in_progress,
+    in_progress_remaining,
+    mark_scanned,
+    pick_next_minion,
+    refresh_in_progress,
+    release_in_progress,
+)
 from agent.tools.minion_tools import get_processes
 
 logger = logging.getLogger(__name__)
@@ -27,6 +35,54 @@ def dispatch_scans() -> None:
         return
     logger.info("Dispatching scan for minion: %s", minion)
     scan_minion.apply_async(args=[minion], expires=IN_PROGRESS_TTL)
+
+
+class ScanRefused(Exception):
+    """A scan must not be queued now."""
+
+
+def _format_remaining(seconds: int) -> str:
+    if seconds < 3600:
+        return f"{max(1, seconds // 60)}m"
+    hours, rest = divmod(seconds, 3600)
+    return f"{hours}h{rest // 60:02d}m"
+
+
+def enqueue_scan(minion: str, *, force: bool = False) -> str:
+    """Queue a scan of `minion` now, unless one is already queued or running. Returns the task ID.
+
+    Takes the same in-progress lock as `dispatch_scans`, so neither a second manual scan
+    nor the scheduler can start another scan of this minion while it is pending.
+    """
+    broker_url = cfg.celery.broker_url
+    if force:
+        refresh_in_progress(broker_url, minion)
+    elif not acquire_in_progress(broker_url, minion):
+        remaining = in_progress_remaining(broker_url, minion)
+        reason = f"a scan of {minion} is already queued or running"
+        if remaining is not None:
+            reason += f" (its lock expires in {_format_remaining(remaining)})"
+        raise ScanRefused(reason)
+    try:
+        return scan_minion.apply_async(args=[minion], expires=IN_PROGRESS_TTL).id
+    except Exception:
+        if not force:
+            release_in_progress(broker_url, minion)
+        raise
+
+
+def enqueue_scans(
+    minions: list[str], *, force: bool = False
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """Queue a scan of each minion. Returns (minion, task ID) and (minion, refusal) pairs."""
+    enqueued: list[tuple[str, str]] = []
+    refused: list[tuple[str, str]] = []
+    for minion in minions:
+        try:
+            enqueued.append((minion, enqueue_scan(minion, force=force)))
+        except ScanRefused as exc:
+            refused.append((minion, str(exc)))
+    return enqueued, refused
 
 
 def _deliver(minion: str, report: str) -> None:
