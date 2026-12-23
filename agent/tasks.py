@@ -44,27 +44,30 @@ class ScanRefused(Exception):
 def _format_remaining(seconds: int) -> str:
     if seconds < 3600:
         return f"{max(1, seconds // 60)}m"
-    hours, rest = divmod(seconds, 3600)
-    return f"{hours}h{rest // 60:02d}m"
+    if seconds < 86_400:
+        hours, rest = divmod(seconds, 3600)
+        return f"{hours}h{rest // 60:02d}m"
+    days, rest = divmod(seconds, 86_400)
+    return f"{days}d{rest // 3600:02d}h"
 
 
 def enqueue_scan(minion: str, *, force: bool = False) -> str:
     """Queue a scan of `minion` now, unless one is already queued or running. Returns the task ID.
 
     Takes the same in-progress lock as `dispatch_scans`, so neither a second manual scan
-    nor the scheduler can start another scan of this minion while it is pending.
+    nor the scheduler can start another scan of this minion while it is pending. Unlike
+    the scheduler's tasks, the task does not expire: `scan --all` can queue more work
+    than the workers get through in days.
     """
     broker_url = cfg.celery.broker_url
-    if force:
-        refresh_in_progress(broker_url, minion)
-    elif not acquire_in_progress(broker_url, minion):
+    if not acquire_in_progress(broker_url, minion, force=force):
         remaining = in_progress_remaining(broker_url, minion)
         reason = f"a scan of {minion} is already queued or running"
         if remaining is not None:
             reason += f" (its lock expires in {_format_remaining(remaining)})"
         raise ScanRefused(reason)
     try:
-        return scan_minion.apply_async(args=[minion], expires=IN_PROGRESS_TTL).id
+        return scan_minion.apply_async(args=[minion]).id
     except Exception:
         if not force:
             release_in_progress(broker_url, minion)

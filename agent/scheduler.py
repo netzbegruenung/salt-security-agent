@@ -11,6 +11,12 @@ SCANNED_KEY = "salt:scanned"
 FIRST_SEEN_KEY = "salt:first_seen"
 IN_PROGRESS_PREFIX = "salt:in_progress:"
 IN_PROGRESS_TTL = 14400  # seconds (4 hours)
+# Manual scans do not expire in the queue, so their lock must outlast a long backlog
+# (e.g. `scan --all` over hundreds of minions). The worker shortens it when it starts.
+QUEUED_TTL = 7 * 86_400  # seconds (7 days)
+
+LOCK_QUEUED = "queued"
+LOCK_RUNNING = "running"
 
 
 def _to_redis_py_url(broker_url: str) -> str:
@@ -92,7 +98,7 @@ def pick_next_minion(
     overdue.sort(key=lambda x: x[1])
 
     for minion, _ in overdue:
-        acquired = r.set(_in_progress_key(minion), "1", nx=True, ex=IN_PROGRESS_TTL)
+        acquired = r.set(_in_progress_key(minion), LOCK_QUEUED, nx=True, ex=IN_PROGRESS_TTL)
         if acquired:
             return minion
     return None
@@ -104,10 +110,13 @@ def mark_scanned(broker_url: str, minion: str) -> None:
     r.delete(_in_progress_key(minion))
 
 
-def acquire_in_progress(broker_url: str, minion: str) -> bool:
-    """Take the in-progress lock for a manual scan; False if a scan already holds it."""
+def acquire_in_progress(broker_url: str, minion: str, *, force: bool = False) -> bool:
+    """Take the in-progress lock for a queued manual scan; False if a scan already holds it.
+
+    With `force`, the lock is taken even if one is held.
+    """
     r = _redis_client(broker_url)
-    return bool(r.set(_in_progress_key(minion), "1", nx=True, ex=IN_PROGRESS_TTL))
+    return bool(r.set(_in_progress_key(minion), LOCK_QUEUED, nx=not force, ex=QUEUED_TTL))
 
 
 def release_in_progress(broker_url: str, minion: str) -> None:
@@ -123,4 +132,15 @@ def in_progress_remaining(broker_url: str, minion: str) -> int | None:
 def refresh_in_progress(broker_url: str, minion: str) -> None:
     """Reset the in-progress lock TTL so it covers actual scan execution, not just queue dwell time."""
     r = _redis_client(broker_url)
-    r.set(_in_progress_key(minion), "1", ex=IN_PROGRESS_TTL)
+    r.set(_in_progress_key(minion), LOCK_RUNNING, ex=IN_PROGRESS_TTL)
+
+
+def release_queued_locks(broker_url: str) -> int:
+    """Drop the locks of scans that are queued but not running; for after a queue purge."""
+    r = _redis_client(broker_url)
+    released = 0
+    for key in r.scan_iter(match=f"{IN_PROGRESS_PREFIX}*"):
+        if r.get(key) == LOCK_QUEUED:
+            r.delete(key)
+            released += 1
+    return released

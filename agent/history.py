@@ -275,6 +275,14 @@ class HistoryStore:
             ).fetchall()
         return [Conversation.from_row(row) for row in rows]
 
+    def scanned_minions(self) -> set[str]:
+        """Minions with at least one recorded scan, whatever its status."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT minion FROM conversations WHERE kind = ?", (KIND_SCAN,)
+            ).fetchall()
+        return {row["minion"] for row in rows}
+
     def events(self, conversation_id: int, *, after: int = 0) -> list[Event]:
         """Events of a conversation in order; `after` skips those up to that event id."""
         with self._lock:

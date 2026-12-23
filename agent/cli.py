@@ -61,26 +61,43 @@ def beat(config: str, loglevel: str, schedule: str | None) -> None:
 @cli.command()
 @click.argument("minion", required=False)
 @click.option("--all", "scan_all", is_flag=True, help="Scan all accepted minions.")
+@click.option(
+    "--missing",
+    is_flag=True,
+    help="Scan accepted minions that have no scan in the conversation history yet.",
+)
 @click.option("--config", default=DEFAULT_CONFIG_PATH, show_default=True, help="Path to config file.")
 @click.option("--force", is_flag=True, help="Queue the scan even if one is already queued or running.")
-def scan(minion: str | None, scan_all: bool, config: str, force: bool) -> None:
+def scan(minion: str | None, scan_all: bool, missing: bool, config: str, force: bool) -> None:
     """Scan a specific MINION immediately (enqueued via Celery)."""
     os.environ[CONFIG_PATH_ENV_VAR] = config
 
-    if scan_all and minion:
-        raise click.UsageError("Pass either MINION or --all, not both.")
-    if not scan_all and not minion:
-        raise click.UsageError("Provide a MINION argument or use --all.")
+    if sum((bool(minion), scan_all, missing)) > 1:
+        raise click.UsageError("Pass only one of MINION, --all and --missing.")
+    if not (minion or scan_all or missing):
+        raise click.UsageError("Provide a MINION argument or use --all or --missing.")
+
+    store = None
+    if missing:
+        from agent.config import load_config
+
+        store = _open_history_store(load_config(), required=True)
 
     from agent.tasks import enqueue_scans
     from agent.scheduler import _list_accepted_minions
 
     minions = _list_accepted_minions()
 
-    if scan_all:
+    if scan_all or missing:
         if not minions:
             click.echo("No accepted minions found.")
             return
+        if missing:
+            scanned = store.scanned_minions()
+            minions = [m for m in minions if m not in scanned]
+            if not minions:
+                click.echo("Every accepted minion already has a scan in the history.")
+                return
         enqueued, refused = enqueue_scans(minions, force=force)
         for m, task_id in enqueued:
             click.echo(f"{m}: enqueued (task ID: {task_id})")
@@ -335,10 +352,13 @@ def flush_queue(config: str, yes: bool) -> None:
     """Discard all queued tasks from the Celery broker."""
     os.environ[CONFIG_PATH_ENV_VAR] = config
 
-    from agent.celery_app import app
+    from agent.celery_app import app, cfg
+    from agent.scheduler import release_queued_locks
 
     if not yes:
         click.confirm("Discard all queued tasks?", abort=True)
 
     purged = app.control.purge()
     click.echo(f"Purged {purged} task(s) from the queue.")
+    released = release_queued_locks(cfg.celery.broker_url)
+    click.echo(f"Released the locks of {released} queued scan(s).")
