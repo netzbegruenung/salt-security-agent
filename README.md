@@ -5,40 +5,7 @@ periodically selects Salt minions, fetches their running process list via the Sa
 and runs an LLM-driven investigation that can inspect filesystem paths on the minion and
 compare them against the Salt repository.
 
-## Architecture
-
-```
-Celery Beat ──► dispatch_scans (task)
-                    │
-                    ▼
-              pick_next_minion (Redis sorted set)
-                    │
-                    ▼
-              scan_minion (task, runs on worker)
-                    │
-                    ├─ get_processes  ──► salt <minion> cmd.run 'ps aux' (container PIDs filtered)
-                    │
-                    └─ run_agent (LLM tool-calling loop)
-                            │
-                            ├─ ls_minion(path)       → salt <minion> cmd.run 'ls -la <path>'
-                            ├─ list_repo_files(path) → os.scandir(repo_path / path)
-                            ├─ read_repo_file(path, offset, limit) → a page of repo_path / path
-                            ├─ read/grep/stat_file_minion(path) (optional; salt.scan_file_reads)
-                            └─ spawn_subagent(task)  → run_subagent (optional; own tool loop,
-                                                       same read-only tools, returns a summary)
-```
-
-- **Broker & state**: Redis
-- **Scheduling**: Celery Beat ticks `dispatch_scans` once a minute; each tick scans the
-  oldest minion whose last scan is older than the configured `scan_period`. Worker
-  concurrency limits parallel scans.
-- **Minion selection**: Redis sorted set (`salt:scanned`) tracks last-scan timestamps.
-  The oldest-scanned minion whose timestamp is older than the scan period is selected;
-  never-scanned minions are always eligible.
-- **LLM communication**: Raw HTTP via `httpx` to any OpenAI-compatible chat completions
-  endpoint.
-- **Conversation history**: every scan, sub-agent and chat is logged to a SQLite
-  database; see [Conversation history](#conversation-history).
+[]![Test-Chat that investigates a Salt minion](screenshot.png)
 
 ## Requirements
 
@@ -435,9 +402,12 @@ A new chat replaces the one you came from (it is closed, not lost). A scan is qu
 the workers exactly like `salt-security-agent scan`, so this machine needs access to the
 broker; the scan appears in the list once a worker starts it. A minion that already has a
 scan queued or running is refused (with "all", it is skipped). This uses the scheduler's
-in-progress lock, which also stops Beat from dispatching a second scan of it. After a
-scan fails for good, the lock stays until it expires (4 hours);
-`salt-security-agent scan <minion> --force` queues one anyway.
+in-progress lock, which also stops Beat from dispatching a second scan of it. Manually
+queued scans never expire in the queue, so a long backlog is worked off completely; their
+lock lasts up to 7 days while queued and 4 hours once a worker starts the scan. After a
+scan fails for good, the lock stays until it expires;
+`salt-security-agent scan <minion> --force` queues one anyway. `flush-queue` releases
+the locks of the queued scans it discards.
 
 The database contains whatever the agent read from your minions — process lists, file
 contents you approved in chats, sub-agent findings — so treat it as sensitive. It is
@@ -485,6 +455,18 @@ Investigate a single minion interactively (see [Interactive chat](#interactive-c
 ```bash
 salt-security-agent chat web-01.example.com
 ```
+
+Queue scans right away instead of waiting for Beat:
+
+```bash
+salt-security-agent scan web-01.example.com   # one minion
+salt-security-agent scan --all                # every accepted minion
+salt-security-agent scan --missing            # every accepted minion without a scan in the history
+```
+
+`--missing` picks up where an interrupted `--all` left off: it skips every minion that
+has a scan recorded in the conversation history, whatever that scan's status (also
+`failed`). Minions whose scan is still queued are skipped as already queued.
 
 Review past scans and chats (see [Conversation history](#conversation-history)):
 
@@ -549,8 +531,9 @@ and:
    scanned at all.
 3. Picks the one with the oldest timestamp from the overdue set; if none are overdue,
    the tick is a no-op.
-4. Adds the chosen minion to `salt:in_progress` with a 1-hour TTL (auto-released if the
-   worker dies).
+4. Adds the chosen minion to `salt:in_progress` with a 4-hour TTL (auto-released if the
+   worker dies). The dispatched task expires after the same 4 hours if no worker picked
+   it up; Beat then dispatches the minion again.
 5. After a successful scan, the timestamp is updated and the lock is released.
 
 With N minions, this naturally yields ~N scans per scan period, spread across the
