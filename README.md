@@ -5,7 +5,7 @@ periodically selects Salt minions, fetches their running process list via the Sa
 and runs an LLM-driven investigation that can inspect filesystem paths on the minion and
 compare them against the Salt repository.
 
-[]![Test-Chat that investigates a Salt minion](screenshot.png)
+![Test-Chat that investigates a Salt minion](screenshot.png)
 
 ## Requirements
 
